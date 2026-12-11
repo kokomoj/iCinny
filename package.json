@@ -10,6 +10,9 @@
     "start": "electron .",
     "selftest": "CINNY_SELFTEST=1 electron .",
     "dist": "npm run sync-web && electron-builder --mac --arm64 --dir",
+    "dist:win": "npm run sync-web && npm run dist:win:x64 && npm run dist:win:arm64",
+    "dist:win:x64": "electron-builder --win nsis --x64",
+    "dist:win:arm64": "electron-builder --win nsis --arm64",
     "release": "scripts/release.sh"
   },
   "build": {
@@ -23,6 +26,8 @@
       "profiles.js",
       "profile-preload.js",
       "updater.js",
+      "updater-win.js",
+      "win-shell.js",
       "build-info.json",
       "update-pubkey.pem",
       "ui/**/*",
@@ -42,6 +47,38 @@
         "NSMicrophoneUsageDescription": "iCinny needs the microphone for voice and video calls.",
         "NSCameraUsageDescription": "iCinny needs the camera for video calls."
       }
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "signtoolOptions": {
+        "sign": "./scripts/sign-win.js",
+        "signingHashAlgorithms": [
+          "sha256"
+        ]
+      },
+      "files": [
+        "build/win/*.png"
+      ]
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "artifactName": "iCinny-${version}-win-${arch}-setup.exe",
+      "shortcutName": "iCinny",
+      "deleteAppDataOnUninstall": false
+    },
+    "toolsets": {
+      "nsis": "1.2.1",
+      "winCodeSign": "1.1.0"
     },
     "directories": {
       "output": "release"

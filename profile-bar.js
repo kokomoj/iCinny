@@ -20,8 +20,54 @@ function hexFor(color) {
   return COLOR_HEX[color] || COLOR_HEX.blue;
 }
 
+// Windows: the caption buttons (minimise/maximise/close, drawn by the OS via
+// titleBarOverlay) sit over the bar's right end, so the bar keeps clear of them.
+const WIN_CAPTION_WIDTH = 140;
+
+// Extra page code for Windows, spliced into the script. Empty strings on macOS
+// so the Mac script stays exactly as it was.
+function platformParts(opts) {
+  if (!opts || opts.platform !== 'win32') {
+    return { css: '', create: '', setLabel: 'bar.textContent = cfg.label;', paint: '' };
+  }
+  const css =
+    "'#icinny-profile-bar{padding-left:40px;padding-right:" + WIN_CAPTION_WIDTH + "px}' +\n" +
+    "        '#icinny-profile-label{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}' +\n" +
+    "        '#icinny-menu-button{position:absolute;left:4px;top:2px;width:32px;height:24px;padding:0;border:0;border-radius:4px;' +\n" +
+    "        'background:transparent;color:inherit;font:16px/24px system-ui,sans-serif;cursor:default;-webkit-app-region:no-drag}' +\n" +
+    "        '#icinny-menu-button:hover{background:rgba(127,127,127,.22)}' +\n        ";
+  // ☰ opens the app menu (frameless windows have no menu bar on Windows).
+  const create = `
+      const menuBtn = document.createElement('button');
+      menuBtn.id = 'icinny-menu-button';
+      menuBtn.type = 'button';
+      menuBtn.title = 'Menu';
+      menuBtn.setAttribute('aria-label', 'Menu');
+      menuBtn.textContent = '\\u2630';
+      menuBtn.addEventListener('click', () => {
+        const r = menuBtn.getBoundingClientRect();
+        if (window.cinnyShell && window.cinnyShell.popupMenu) window.cinnyShell.popupMenu(Math.round(r.left), Math.round(r.bottom));
+      });
+      bar.appendChild(menuBtn);
+      const labelEl = document.createElement('span');
+      labelEl.id = 'icinny-profile-label';
+      bar.appendChild(labelEl);`;
+  const setLabel = "{ const l = document.getElementById('icinny-profile-label'); if (l) l.textContent = cfg.label; }";
+  // Tell the shell the bar colour so the caption buttons match it.
+  const paint = `
+      const tint = rgb(mix(bg, c, dark ? 0.32 : 0.2));
+      if (window.__icinnyOverlayTint !== tint && window.cinnyShell && window.cinnyShell.setTitleBarColors) {
+        window.__icinnyOverlayTint = tint;
+        window.cinnyShell.setTitleBarColors(tint);
+      }`;
+  return { css, create, setLabel, paint };
+}
+
 // Returns JS (run in the page) that creates or updates the bar.
-function barScript(color, label) {
+// opts.platform === 'win32' adds the Windows parts (☰ button, caption-button
+// padding, overlay colour reports); without it the script is the Mac one.
+function barScript(color, label, opts) {
+  const w = platformParts(opts);
   const cfg = JSON.stringify({ hex: hexFor(color), label: String(label || ''), h: BAR_HEIGHT });
   return `(() => {
     const cfg = ${cfg};
@@ -53,7 +99,7 @@ function barScript(color, label) {
       const c = hex(cfg.hex);
       bar.style.background = rgb(mix(bg, c, dark ? 0.32 : 0.2));
       bar.style.borderBottom = '1px solid ' + rgb(mix(bg, c, dark ? 0.55 : 0.4));
-      bar.style.color = dark ? 'rgba(255,255,255,0.88)' : 'rgba(0,0,0,0.75)';
+      bar.style.color = dark ? 'rgba(255,255,255,0.88)' : 'rgba(0,0,0,0.75)';${w.paint}
     }
     let bar = document.getElementById('icinny-profile-bar');
     if (!bar) {
@@ -64,13 +110,13 @@ function barScript(color, label) {
         '-webkit-app-region:drag;-webkit-user-select:none;user-select:none;display:flex;align-items:center;' +
         'justify-content:center;font:600 12px/1 -apple-system,system-ui,sans-serif;letter-spacing:.02em;box-sizing:border-box;' +
         'transition:background-color .3s ease}' +
-        'html,body{height:100%}' +
+        ${w.css}'html,body{height:100%}' +
         'body{box-sizing:border-box;padding-top:' + cfg.h + 'px !important}' +
         '#root{height:100% !important}';
       document.head.appendChild(st);
       bar = document.createElement('div');
       bar.id = 'icinny-profile-bar';
-      document.body.appendChild(bar);
+      document.body.appendChild(bar);${w.create}
       // Follow Cinny theme changes (light/dark/system).
       const mo = new MutationObserver(() => requestAnimationFrame(paint));
       mo.observe(document.documentElement, { attributes: true, subtree: false });
@@ -78,9 +124,9 @@ function barScript(color, label) {
       window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', paint);
       setInterval(paint, 3000);
     }
-    bar.textContent = cfg.label;
+    ${w.setLabel}
     paint();
   })();`;
 }
 
-module.exports = { BAR_HEIGHT, COLOR_HEX, hexFor, barScript };
+module.exports = { BAR_HEIGHT, COLOR_HEX, WIN_CAPTION_WIDTH, hexFor, barScript };

@@ -21,6 +21,23 @@ iCinny can run several copies side by side, each signed into a different account
 
 The original "iCinny" is the default profile and keeps its existing login. Named profiles store their data separately. Updates are handled by the default profile and apply to all of them together.
 
+## Windows
+
+1. Download the installer for your PC:
+   - **[iCinny-win-x64-setup.exe](https://github.com/kokomoj/iCinny/releases/latest/download/iCinny-win-x64-setup.exe)** for most PCs (Intel or AMD).
+   - **[iCinny-win-arm64-setup.exe](https://github.com/kokomoj/iCinny/releases/latest/download/iCinny-win-arm64-setup.exe)** for ARM PCs (for example Snapdragon laptops).
+2. Run it. It installs for your user only, with no administrator prompt, and adds an **iCinny** Start-menu shortcut.
+
+If a build is not code-signed, Windows SmartScreen shows "Windows protected your PC" on the first run: click **More info → Run anyway**. Signed builds don't show this warning (a brand-new signing certificate can still trigger it for a while until it builds up reputation).
+
+On Windows, iCinny lives in the system tray: closing a window hides it, and **Quit** in the tray menu (or Ctrl+Q) exits. It checks for updates shortly after launch and every 4 hours, and **Check for Updates…** is in the tray menu and the ☰ menu. **Restart Now** installs the update and reopens your windows; **Later** installs it the next time you quit.
+
+Where things are:
+- The program: `%LOCALAPPDATA%\Programs\iCinny`
+- Your data (sign-in, settings, cache): `%APPDATA%\iCinny`, and named profiles in `%APPDATA%\iCinny Profiles`
+
+To uninstall, use **Settings → Apps → Installed apps → iCinny → Uninstall**. Your data is kept, so reinstalling brings back your sign-ins; delete the two `%APPDATA%` folders above to remove it too.
+
 ## How updates are protected
 
 Each release publishes a `latest.json` feed. An update is only installed if:
@@ -28,9 +45,11 @@ Each release publishes a `latest.json` feed. An update is only installed if:
 - the feed carries a valid Ed25519 signature from the release key (the public key ships inside the app), and
 - the downloaded app passes a strict code-signature check and is signed by the same Apple Developer team.
 
+Windows installs use their own feeds, `latest-win-x64.json` and `latest-win-arm64.json`, signed with the same release key. The signed text names the platform and architecture, so a Mac feed signature can't be reused for Windows (or x64 for ARM). A Windows update runs only if the installer's SHA-256 matches the feed and the feed signature is valid; and when the installed app is code-signed, the new installer must carry a valid Authenticode signature from the same publisher.
+
 ## Building
 
-`scripts/release.sh` builds the Cinny web client at its latest stable tag, applies the shell patches in `scripts/`, packages with electron-builder, signs and notarizes, and publishes a GitHub release. Signing keys and Apple credentials are not in this repository.
+`scripts/release.sh` builds the Cinny web client at its latest stable tag, applies the shell patches in `scripts/`, packages with electron-builder, signs and notarizes, and publishes a GitHub release. With `--win` it also builds both Windows installers (`scripts/release-win.sh`) into the same release. Windows signing uses `scripts/sign-win.js` (jsign with Azure Trusted Signing), configured through an env file named by `ICINNY_WIN_SIGN_ENV`; `scripts/test-sign-win.sh` proves the hook with a throwaway self-signed certificate. Signing keys, certificates and Apple credentials are not in this repository.
 
 ## License
 

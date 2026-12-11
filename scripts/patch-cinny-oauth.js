@@ -23,9 +23,10 @@
 //   5. Sign out: for OAuth sessions, revoke + clear the main-process token
 //      before Cinny's normal logout.
 //
-// Each edit is anchored; if an anchor moves upstream the patch WARNs and skips
-// EVERY edit (so a partial, inconsistent patch is never written) and the build
-// still produces a working password-login app.
+// Each edit is anchored. If any anchor moves upstream the patch writes NOTHING
+// (a partial, inconsistent patch is never written) and exits 1. OAuth sign-in
+// is a feature users would notice vanishing, so release.sh (set -euo pipefail)
+// must stop before anything is built or published, like the sections patch.
 const fs = require('fs');
 const path = require('path');
 
@@ -477,8 +478,8 @@ function run() {
   }
 
   if (!ok) {
-    console.warn('oauth patch: one or more anchors missing — leaving stock login (no OAuth).');
-    return 0;
+    console.error('oauth patch: one or more anchors missing — stopping the build (no OAuth would ship).');
+    return 1;
   }
 
   // Everything matched → apply edits and write new files.

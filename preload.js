@@ -59,6 +59,23 @@ contextBridge.exposeInMainWorld('cinnyShell', {
       return () => oauthStatusListeners.delete(fn);
     },
   },
+
+  // Windows only: the header bar's ☰ menu, caption-button colours, and showing
+  // a window hidden in the tray when its notification is clicked. Main checks
+  // that each request comes from the sending window itself.
+  ...(process.platform === 'win32'
+    ? {
+        popupMenu(x, y) {
+          ipcRenderer.send('shell:popup-menu', { x: Number(x) || 0, y: Number(y) || 0 });
+        },
+        setTitleBarColors(tint) {
+          ipcRenderer.send('shell:title-bar-colors', String(tint || ''));
+        },
+        showWindow() {
+          ipcRenderer.send('shell:show-window');
+        },
+      }
+    : {}),
 });
 
 // Fallback for when the build-time count patch is missing: Cinny swaps the favicon to

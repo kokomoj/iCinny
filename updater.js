@@ -14,6 +14,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFile, spawn } = require('child_process');
+const WinU = require('./updater-win');
 
 const BUNDLE_ID = 'app.icinny.mac';
 const TEAM_ID = '7L57749AJF'; // Developer ID team: a Developer-ID build must only accept same-team updates.
@@ -148,6 +149,19 @@ async function gateStagedUpdate(runningAppPath, stagedAppPath, opts = {}) {
 
 
 async function check({ manual = false } = {}) {
+  // Windows has its own path (NSIS installer instead of a .app bundle swap).
+  if (process.platform === 'win32') return checkWin({ manual });
+  // The updater swaps a macOS .app bundle (ditto, codesign, xattr). Other
+  // platforms don't use it; a manual check just says so.
+  if (process.platform !== 'darwin') {
+    if (manual) {
+      dialog.showMessageBox({
+        message: 'Updates aren’t available yet',
+        detail: `You have iCinny ${BUILD.version} (build ${BUILD.build}). Automatic updates aren’t available on this platform; install new versions from the download page.`,
+      });
+    }
+    return;
+  }
   if (checking || staged) {
     if (manual && staged) promptRestart();
     return;
@@ -213,6 +227,87 @@ async function check({ manual = false } = {}) {
   }
 }
 
+// --- Windows -----------------------------------------------------------------
+// Feed latest-win-<arch>.json next to the Mac feed; gates live in updater-win.js:
+// newer + arch + Ed25519 (before download), then sha256 + Authenticode publisher
+// (after download). Nothing that failed a gate is ever run.
+const WIN_FEED_URL = WinU.winFeedUrl(FEED_URL, process.arch);
+const winUpdatesDir = () => path.join(app.getPath('userData'), 'updates');
+
+async function checkWin({ manual = false } = {}) {
+  if (checking || staged) {
+    if (manual && staged) promptRestart();
+    return;
+  }
+  if (!app.isPackaged) return;
+  checking = true;
+  try {
+    const feed = await fetchJSON(WIN_FEED_URL);
+    const pre = WinU.checkWinFeed(feed, { arch: process.arch, current: BUILD, pubkey: PUBKEY });
+    if (pre.upToDate) {
+      log('up to date', BUILD.version, BUILD.build);
+      if (manual) dialog.showMessageBox({ message: `iCinny is up to date (${BUILD.version} build ${BUILD.build}).` });
+      return;
+    }
+    if (!pre.ok) throw new Error(pre.reason);
+    log('update available', feed.version, feed.build);
+
+    fs.mkdirSync(winUpdatesDir(), { recursive: true });
+    const work = fs.mkdtempSync(path.join(winUpdatesDir(), 'u-'));
+    const installer = path.join(work, `iCinny-${feed.version}-b${feed.build}-setup.exe`);
+    const sha = await download(new URL(feed.url, WIN_FEED_URL).toString(), installer);
+    const gate = await WinU.checkWinInstaller({
+      feed,
+      sha256: sha,
+      installerPath: installer,
+      runningExePath: process.execPath,
+      winPublisher: BUILD.winPublisher || '',
+    });
+    log('installer gate:', gate.reason);
+    if (!gate.ok) {
+      fs.rmSync(work, { recursive: true, force: true });
+      throw new Error(`update rejected: ${gate.reason}`);
+    }
+
+    staged = { installerPath: installer, version: feed.version, build: feed.build, notes: feed.notes || '' };
+    log('staged', staged);
+    promptRestart();
+  } catch (e) {
+    log('check failed:', e.message);
+    if (manual) {
+      // Same plain-language wording as the Mac path; details stay in the log.
+      if (e.status === 404) {
+        dialog.showMessageBox({
+          message: 'No updates available',
+          detail: `You have iCinny ${BUILD.version} (build ${BUILD.build}). There's no newer release yet.`,
+        });
+      } else {
+        dialog.showMessageBox({
+          type: 'warning',
+          message: "Couldn't check for updates",
+          detail: 'Check your internet connection and try again later.',
+        });
+      }
+    }
+  } finally {
+    checking = false;
+  }
+}
+
+// Run the gated installer detached and let it replace this install.
+// relaunch=true ("Restart Now") adds --force-run so the app starts again;
+// install-on-quit leaves it closed. The installer closes any iCinny still running.
+function runWinInstaller(relaunch) {
+  if (!staged || !staged.installerPath) return false;
+  const args = ['/S', '--updated'];
+  if (relaunch) args.push('--force-run');
+  const child = spawn(staged.installerPath, args, { detached: true, stdio: 'ignore', windowsHide: true });
+  child.unref();
+  log('installer launched', staged.installerPath, args.join(' '));
+  staged = null;
+  return true;
+}
+
 function promptRestart() {
   if (!staged) return;
   if (UPDATE_TEST) {
@@ -233,6 +328,7 @@ function promptRestart() {
     })
     .then(({ response }) => {
       if (response === 0) {
+        if (process.platform === 'win32') runWinInstaller(true);
         app.isQuitting = true;
         app.quit();
       }
@@ -247,6 +343,12 @@ function promptRestart() {
 
 // Called on before-quit: if an update is staged, hand off to the swap helper.
 function installOnQuit(opts = {}) {
+  // Windows: a staged (gated) installer runs silently; the app stays closed.
+  if (process.platform === 'win32') {
+    runWinInstaller(false);
+    return;
+  }
+  if (process.platform !== 'darwin') return; // bundle swap is macOS-only
   if (!staged) return;
   const target = currentAppPath();
   if (!target.endsWith('.app')) return;
@@ -276,6 +378,12 @@ function installOnQuit(opts = {}) {
 
 function start(windowGetter, opts = {}) {
   getWindow = windowGetter;
+  if (process.platform !== 'darwin' && process.platform !== 'win32') return; // no updater elsewhere
+  if (process.platform === 'win32') {
+    // Installers from earlier updates (the one that just ran may still be
+    // locked; that's fine, the next start clears it).
+    try { fs.rmSync(winUpdatesDir(), { recursive: true, force: true }); } catch {}
+  }
   setTimeout(() => check(), UPDATE_TEST ? 2000 : 15 * 1000);
   setInterval(() => check(), CHECK_EVERY_MS);
 }

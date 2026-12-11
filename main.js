@@ -8,7 +8,7 @@
 // so its login is untouched); every NAMED profile uses its own persisted
 // session partition so its storage is isolated. The coloured header bar and the
 // notification tag — applied per window — are how profiles are told apart.
-const { app, BrowserWindow, protocol, net, shell, session, Menu, dialog, ipcMain, nativeImage } = require('electron');
+const { app, BrowserWindow, protocol, net, shell, session, Menu, dialog, ipcMain, nativeImage, Tray, powerMonitor } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { pathToFileURL } = require('url');
@@ -16,6 +16,12 @@ const updater = require('./updater');
 const P = require('./profiles');
 const oauth = require('./oauth');
 const profileBar = require('./profile-bar');
+const W = require('./win-shell');
+
+// Windows-only behaviour (tray, taskbar overlay, caption buttons, X hides) is
+// behind IS_WIN; every macOS path is unchanged.
+const IS_WIN = process.platform === 'win32';
+const WIN_ICON_DIR = path.join(__dirname, 'build', 'win');
 
 const SCHEME = 'cinny';
 const HOST = 'app';
@@ -26,6 +32,9 @@ const APP_NAME = 'iCinny';
 const PROFILE_ICON_DIR = path.join(__dirname, 'build', 'profile-icons');
 
 app.setName(APP_NAME);
+// Windows drops toasts from an app without an AppUserModelID; it must match
+// the Start-menu shortcut the installer creates (electron-builder uses appId).
+if (IS_WIN) app.setAppUserModelId('app.icinny.mac');
 
 // --- userData (default profile) --------------------------------------------
 // There is only one process. userData is the DEFAULT profile's store: the
@@ -156,6 +165,10 @@ function setupSession(ses) {
 // --- Windows (one per profile) ---------------------------------------------
 const windows = new Map(); // slug -> BrowserWindow
 const wcToSlug = new Map(); // webContents.id -> slug
+let lastUsedSlug = null; // Windows: the profile window focused most recently
+// Windows: set when the app is really quitting (Quit, shutdown, sign-out), so
+// the X-hides-the-window close handler lets windows close.
+const quitState = W.createQuitState();
 
 function slugForWebContents(wc) {
   return wc ? (wcToSlug.get(wc.id) || null) : null;
@@ -164,6 +177,11 @@ function slugForWebContents(wc) {
 function frontWindow() {
   const focused = BrowserWindow.getFocusedWindow();
   if (focused && wcToSlug.has(focused.webContents.id)) return focused;
+  if (IS_WIN) {
+    // Windows: the last-used window, even when hidden in the tray.
+    const last = lastUsedSlug && windows.get(lastUsedSlug);
+    if (last && !last.isDestroyed()) return last;
+  }
   for (const w of windows.values()) if (w && !w.isDestroyed()) return w;
   return null;
 }
@@ -189,7 +207,8 @@ function iconDataUrl(color) {
 function applyProfileBar(win, slug) {
   if (!win || win.isDestroyed()) return;
   const color = (profileFor(slug) || {}).color || P.DEFAULT_COLOR;
-  win.webContents.executeJavaScript(profileBar.barScript(color, profileName(slug)), true).catch(() => {});
+  const opts = IS_WIN ? { platform: 'win32' } : undefined;
+  win.webContents.executeJavaScript(profileBar.barScript(color, profileName(slug), opts), true).catch(() => {});
 }
 
 // Tag notifications (coloured dot + name prefix, coloured icon) once there is
@@ -232,6 +251,7 @@ function applyNotificationTag(win, slug) {
 function openProfileWindow(slug) {
   const existing = windows.get(slug);
   if (existing && !existing.isDestroyed()) {
+    if (IS_WIN && existing.isMinimized()) existing.restore();
     existing.show();
     existing.focus();
     return existing;
@@ -251,8 +271,12 @@ function openProfileWindow(slug) {
     backgroundColor: '#1a1a1a',
     // The native title bar is replaced by a profile-coloured header bar drawn
     // in the page (profile-bar.js); the traffic lights stay, centred in it.
+    // Windows: the OS draws minimise/maximise/close over the bar's right end
+    // (titleBarOverlay); their colours follow the bar (shell:title-bar-colors).
     titleBarStyle: 'hidden',
-    trafficLightPosition: { x: 12, y: 7 },
+    ...(IS_WIN
+      ? { titleBarOverlay: { color: '#1a1a1a', symbolColor: '#ffffff', height: profileBar.BAR_HEIGHT } }
+      : { trafficLightPosition: { x: 12, y: 7 } }),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -309,6 +333,8 @@ function openProfileWindow(slug) {
     if (windows.get(slug) === win) windows.delete(slug);
   });
 
+  if (IS_WIN) setupWindowsWindow(win, slug);
+
   return win;
 }
 
@@ -317,6 +343,7 @@ const badgeCounts = new Map(); // webContents.id -> count (>0 number, -1 dot, 0 
 let lastBadge = null;
 
 function refreshBadge() {
+  if (IS_WIN) updateTray(); // tooltip shows the exact total, so before the early return
   let total = 0;
   let anyDot = false;
   for (const c of badgeCounts.values()) {
@@ -336,8 +363,159 @@ function refreshBadge() {
 function setupBadge() {
   ipcMain.on('badge', (e, { count }) => {
     if (!wcToSlug.has(e.sender.id)) return; // only our profile windows
+    const prev = badgeCounts.get(e.sender.id) || 0;
     badgeCounts.set(e.sender.id, Number(count) || 0);
+    if (IS_WIN) windowBadge(e.sender, prev, badgeCounts.get(e.sender.id));
     refreshBadge();
+  });
+}
+
+// --- Windows: taskbar, tray, caption buttons, close-to-tray ------------------
+let tray = null;
+
+function winIcon(name) {
+  const img = nativeImage.createFromPath(path.join(WIN_ICON_DIR, `${name}.png`));
+  return img.isEmpty() ? null : img;
+}
+
+function showWindow(w) {
+  if (!w || w.isDestroyed()) return;
+  if (w.isMinimized()) w.restore();
+  w.show();
+  w.focus();
+}
+
+// Per-window taskbar overlay (app.setBadgeCount does nothing on Windows), and
+// a taskbar flash when that window's count goes up while it isn't focused.
+function windowBadge(wc, prev, next) {
+  const win = BrowserWindow.fromWebContents(wc);
+  if (!win || win.isDestroyed()) return;
+  const name = W.badgeName(next);
+  win.setOverlayIcon(name ? winIcon(name) : null, W.badgeDescription(next));
+  if (W.shouldFlash(prev, next, win.isFocused())) win.flashFrame(true);
+}
+
+function isProfileVisible(slug) {
+  const w = windows.get(slug);
+  return !!w && !w.isDestroyed() && w.isVisible();
+}
+
+function trayMenu() {
+  return Menu.buildFromTemplate(W.trayMenuTemplate({
+    profileWindowItems: () => profileWindowItems(isProfileVisible),
+    editProfiles: () => editFrontProfile(),
+    checkForUpdates: () => updater.check({ manual: true }),
+    openAtLogin: app.getLoginItemSettings().openAtLogin,
+    setOpenAtLogin: (on) => {
+      app.setLoginItemSettings({ openAtLogin: on });
+      updateTray();
+    },
+    quit: () => app.quit(),
+  }));
+}
+
+function updateTray() {
+  if (!tray || tray.isDestroyed()) return;
+  const st = W.trayState(badgeCounts.values());
+  tray.setToolTip(st.tooltip);
+  const img = winIcon(st.unread ? 'tray-unread' : 'tray');
+  if (img) tray.setImage(img);
+  tray.setContextMenu(trayMenu());
+}
+
+function createTray() {
+  tray = new Tray(winIcon('tray') || nativeImage.createEmpty());
+  tray.on('click', () => {
+    const w = frontWindow();
+    if (w) showWindow(w);
+    else openProfileWindow(P.DEFAULT_SLUG);
+  });
+  updateTray();
+}
+
+// Ctrl+`: the next visible profile window.
+function cycleWindows() {
+  const order = [];
+  for (const [slug, w] of windows.entries()) if (w && !w.isDestroyed() && w.isVisible()) order.push(slug);
+  const focused = BrowserWindow.getFocusedWindow();
+  const current = focused ? slugForWebContents(focused.webContents) : null;
+  const next = W.nextInCycle(order, current);
+  if (next) showWindow(windows.get(next));
+}
+
+function hideFocusedWindow() {
+  const w = BrowserWindow.getFocusedWindow();
+  if (w && wcToSlug.has(w.webContents.id)) w.hide();
+  else if (w) w.close();
+}
+
+// Shutdown / sign-out: never block it. before-quit is not emitted then on
+// Windows, so remember the open windows here too.
+function markQuitting(reason) {
+  if (quitState.quitting) return;
+  quitState.markQuitting(reason);
+  app.isQuitting = true;
+  if (reason !== 'before-quit') persistOpenWindows();
+}
+
+function setupWindowsWindow(win, slug) {
+  win.on('focus', () => {
+    lastUsedSlug = slug;
+    win.flashFrame(false);
+  });
+  // X hides the window (notifications keep arriving); really closing only
+  // happens while quitting.
+  win.on('close', (e) => {
+    if (W.closeAction({ platform: process.platform, quitting: quitState.quitting }) === 'hide') {
+      e.preventDefault();
+      win.hide();
+    }
+  });
+  win.on('show', rebuildMenu); // menu + tray ticks follow visibility
+  win.on('hide', rebuildMenu);
+  win.on('closed', rebuildMenu);
+  win.on('query-session-end', () => markQuitting('session-end'));
+  win.on('session-end', () => markQuitting('session-end'));
+  // A notification click shows the window first (it may be hidden in the
+  // tray); the page then opens the room.
+  win.webContents.on('dom-ready', () => {
+    win.webContents.executeJavaScript(W.notifyShowScript(), true).catch(() => {});
+  });
+  // Keyboard shortcuts, also when the (hidden) menu bar doesn't see them.
+  win.webContents.on('before-input-event', (e, input) => {
+    if (input.type !== 'keyDown' || !input.control || input.alt || input.meta) return;
+    const key = String(input.key || '').toLowerCase();
+    if (key === 'q') { e.preventDefault(); app.quit(); }
+    else if (key === 'w') { e.preventDefault(); win.hide(); }
+    else if (input.code === 'Backquote') { e.preventDefault(); cycleWindows(); }
+  });
+}
+
+// Requests from a profile window's page (via preload). Each one must come from
+// that window's own webContents.
+function senderWindow(e) {
+  const slug = slugForWebContents(e.sender);
+  const win = slug ? windows.get(slug) : null;
+  return W.senderIsWindow(e.sender, win) ? win : null;
+}
+
+function setupWindowsIpc() {
+  ipcMain.on('shell:title-bar-colors', (e, tint) => {
+    const win = senderWindow(e);
+    const colors = W.overlayColors(tint);
+    if (win && colors) win.setTitleBarOverlay(colors);
+  });
+  ipcMain.on('shell:popup-menu', (e, pos) => {
+    const win = senderWindow(e);
+    const menu = Menu.getApplicationMenu();
+    if (!win || !menu) return;
+    const x = Number(pos && pos.x);
+    const y = Number(pos && pos.y);
+    const ok = Number.isFinite(x) && Number.isFinite(y);
+    menu.popup(ok ? { window: win, x: Math.round(x), y: Math.round(y) } : { window: win });
+  });
+  ipcMain.on('shell:show-window', (e) => {
+    showWindow(senderWindow(e));
   });
 }
 
@@ -358,7 +536,9 @@ function setupOAuth() {
 let editorWin = null;
 function openProfileEditor(mode, slug) {
   if (editorWin && !editorWin.isDestroyed()) { editorWin.focus(); return; }
-  const parent = frontWindow();
+  let parent = frontWindow();
+  // Windows: a window hidden in the tray can't host a modal editor.
+  if (IS_WIN && parent && !parent.isVisible()) parent = null;
   editorWin = new BrowserWindow({
     width: 420,
     height: 460,
@@ -469,13 +649,16 @@ function deleteProfileFlow(slug) {
     defaultId: 1,
     cancelId: 1,
     message: `Delete the profile “${p.name}”?`,
-    detail: `This removes its data on this Mac and signs that account out here. You can add the account again later. This can’t be undone.`,
+    detail: `This removes its data on this ${IS_WIN ? 'PC' : 'Mac'} and signs that account out here. You can add the account again later. This can’t be undone.`,
   });
   if (choice !== 0) return;
 
-  // Close its window.
+  // Close its window (on Windows close() would only hide it).
   const win = windows.get(slug);
-  if (win && !win.isDestroyed()) win.close();
+  if (win && !win.isDestroyed()) {
+    if (IS_WIN) win.destroy();
+    else win.close();
+  }
   windows.delete(slug);
 
   // Clear its partition storage, then its on-disk oauth dir.
@@ -513,81 +696,86 @@ function updateAboutPanel() {
   });
 }
 
-function profilesMenu() {
+// One checkbox per profile (click shows/focuses its window). isChecked(slug)
+// decides the tick: open (macOS Profiles menu) or visible (Windows).
+function profileWindowItems(isChecked) {
   const reg = readRegistry();
   const items = [];
   for (const p of reg) {
     const label = p.slug === P.DEFAULT_SLUG ? (p.name || APP_NAME) : p.name;
-    const isOpen = windows.has(p.slug) && !windows.get(p.slug).isDestroyed();
     items.push({
       label,
       type: 'checkbox',
-      checked: isOpen,
+      checked: isChecked(p.slug),
       click: () => openProfileWindow(p.slug),
     });
   }
+  return items;
+}
+
+function isProfileOpen(slug) {
+  return windows.has(slug) && !windows.get(slug).isDestroyed();
+}
+
+function editFrontProfile() {
+  const w = frontWindow();
+  const slug = w ? slugForWebContents(w.webContents) : P.DEFAULT_SLUG;
+  openProfileEditor('edit', slug || P.DEFAULT_SLUG);
+}
+
+function deleteProfileItem() {
+  const deletable = readRegistry().filter((p) => p.slug !== P.DEFAULT_SLUG);
+  if (!deletable.length) return null;
+  return {
+    label: 'Delete Profile',
+    submenu: deletable.map((p) => ({ label: `${p.name}…`, click: () => deleteProfileFlow(p.slug) })),
+  };
+}
+
+function profilesMenu() {
+  const items = profileWindowItems(isProfileOpen);
   items.push({ type: 'separator' });
   items.push({ label: 'New Profile…', click: () => openProfileEditor('new') });
   items.push({
     label: 'Edit This Profile…',
-    click: () => {
-      const w = frontWindow();
-      const slug = w ? slugForWebContents(w.webContents) : P.DEFAULT_SLUG;
-      openProfileEditor('edit', slug || P.DEFAULT_SLUG);
-    },
+    click: () => editFrontProfile(),
   });
 
-  const deletable = reg.filter((p) => p.slug !== P.DEFAULT_SLUG);
-  if (deletable.length) {
-    items.push({
-      label: 'Delete Profile',
-      submenu: deletable.map((p) => ({ label: `${p.name}…`, click: () => deleteProfileFlow(p.slug) })),
-    });
-  }
+  const del = deleteProfileItem();
+  if (del) items.push(del);
   return { label: 'Profiles', submenu: items };
 }
 
+// Windows has no app-wide About panel; a plain dialog instead.
+function showAboutDialog() {
+  dialog.showMessageBox(frontWindow() || undefined, {
+    type: 'info',
+    title: `About ${APP_NAME}`,
+    message: `${APP_NAME} ${updater.BUILD.version} (build ${updater.BUILD.build})`,
+    detail: `${aboutCredits()}\nElectron ${process.versions.electron}`,
+  });
+}
+
 function buildMenuTemplate() {
-  return [
-    {
-      label: app.name,
-      submenu: [
-        { role: 'about' },
-        { label: 'Check for Updates…', click: () => updater.check({ manual: true }) },
-        { type: 'separator' },
-        { role: 'services' },
-        { type: 'separator' },
-        { role: 'hide' },
-        { role: 'hideOthers' },
-        { role: 'unhide' },
-        { type: 'separator' },
-        { role: 'quit' },
-      ],
-    },
-    { role: 'editMenu' },
-    {
-      label: 'View',
-      submenu: [
-        { role: 'reload' },
-        { role: 'forceReload' },
-        { role: 'toggleDevTools' },
-        { type: 'separator' },
-        { role: 'resetZoom' },
-        { role: 'zoomIn' },
-        { role: 'zoomOut' },
-        { type: 'separator' },
-        { role: 'togglefullscreen' },
-      ],
-    },
-    profilesMenu(),
-    // The standard Window menu lists every open window by title ("iCinny —
-    // <Name>") and gives Cmd+` to cycle them.
-    { role: 'windowMenu' },
-  ];
+  return W.menuTemplate(process.platform, {
+    appName: app.name,
+    checkForUpdates: () => updater.check({ manual: true }),
+    profilesMenu,
+    // Windows only:
+    about: showAboutDialog,
+    newProfile: () => openProfileEditor('new'),
+    editProfile: editFrontProfile,
+    deleteProfileItem,
+    closeWindow: hideFocusedWindow,
+    quit: () => app.quit(),
+    cycleWindows,
+    profileWindowItems: () => profileWindowItems(isProfileVisible),
+  });
 }
 
 function rebuildMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(buildMenuTemplate()));
+  if (IS_WIN) updateTray();
 }
 
 // --- Which profile windows to open on launch -------------------------------
@@ -664,6 +852,10 @@ app.whenReady().then(() => {
   setupOAuth();
   rebuildMenu();
   updateAboutPanel();
+  if (IS_WIN) {
+    setupWindowsIpc();
+    powerMonitor.on('shutdown', () => markQuitting('shutdown'));
+  }
 
   if (SELFTEST) {
     openProfileWindow(P.DEFAULT_SLUG);
@@ -672,12 +864,19 @@ app.whenReady().then(() => {
   }
 
   for (const slug of slugsToOpenAtLaunch()) openProfileWindow(slug);
+  if (IS_WIN) createTray();
   // Single updater for the one process.
   updater.start(() => frontWindow(), { appData: APP_DATA });
 });
 
 app.on('second-instance', () => {
   const w = frontWindow();
+  if (IS_WIN) {
+    // Windows: bring back the window even if it is hidden in the tray.
+    if (w) showWindow(w);
+    else openProfileWindow(P.DEFAULT_SLUG);
+    return;
+  }
   if (w) { w.show(); w.focus(); }
 });
 
@@ -689,6 +888,7 @@ app.on('activate', () => {
 
 app.on('before-quit', () => {
   app.isQuitting = true;
+  if (IS_WIN) markQuitting('before-quit');
   // Remember which profile windows were open so an update relaunch restores them.
   persistOpenWindows();
   updater.installOnQuit({ appData: APP_DATA });
@@ -697,6 +897,7 @@ app.on('before-quit', () => {
 app.on('window-all-closed', () => {
   // macOS convention: the app stays alive in the Dock when all windows close;
   // clicking the Dock icon (activate) reopens the default profile window.
+  // Windows: the app stays in the tray (X only hides), unless it is quitting.
   // Other platforms quit.
-  if (process.platform !== 'darwin') app.quit();
+  if (W.quitWhenAllClosed(process.platform) || (IS_WIN && quitState.quitting)) app.quit();
 });

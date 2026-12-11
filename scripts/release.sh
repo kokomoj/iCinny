@@ -9,6 +9,12 @@
 #   scripts/release.sh --test     → build a SIGNED+NOTARIZED+STAPLED app with the next
 #                                   build number but publish NOTHING to the live feed.
 #                                   The zip is copied to <PUB>/test/ only. Implies a build.
+#   scripts/release.sh --win      → (with any mode) also build the x64 and arm64 Windows
+#                                   installers (scripts/release-win.sh). A release/pre-release
+#                                   uploads them plus the signed latest-win-<arch>.json feeds to
+#                                   the same GitHub release; --test copies them next to the Mac
+#                                   test zip. Signed when $ICINNY_WIN_SIGN_ENV points at the
+#                                   signing settings; a normal (non-pre) release refuses unsigned.
 # --force and --test may be combined. Output: one line starting with
 # RELEASED / UP_TO_DATE / TEST_BUILD / FAILED (cron-friendly).
 set -euo pipefail
@@ -27,11 +33,12 @@ FEED_URL="https://github.com/$GH_REPO/releases/latest/download/latest.json"
 STABLE_ZIP="iCinny-mac-arm64.zip"   # same file under a fixed name: the link to give people
 
 # --- arg parsing: accept --force and/or --test in any order --------------------
-FORCE=""; TEST=""; PRE=""; BUILD_OVERRIDE=""
+FORCE=""; TEST=""; PRE=""; BUILD_OVERRIDE=""; WIN=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --force) FORCE="--force" ;;
     --test)  TEST="--test" ;;
+    --win)   WIN="--win" ;;
     --prerelease) PRE="--prerelease"; FORCE="--force" ;;
     --build) shift; BUILD_OVERRIDE="${1:?--build needs a number}" ;;
     *) echo "FAILED: unknown arg $1"; exit 1 ;;
@@ -41,6 +48,18 @@ done
 
 cd "$ROOT"
 fail() { echo "FAILED: $*"; exit 1; }
+
+# --- Windows signing (only with --win) -------------------------------------------
+# Checked up front so a release can't build for minutes and then publish unsigned.
+WIN_SIGN_MODE=""; WIN_PUBLISHER=""
+if [[ -n "$WIN" ]]; then
+  WIN_SIGN_MODE="$(node scripts/sign-win.js --mode)" || fail "Windows signing settings (ICINNY_WIN_SIGN_ENV) are incomplete"
+  WIN_PUBLISHER="$(node scripts/sign-win.js --publisher)"
+  if [[ -z "$TEST" ]]; then
+    [[ "$WIN_SIGN_MODE" == "pkcs12" ]] && fail "refusing to publish Windows installers signed with a local test certificate"
+    [[ "$WIN_SIGN_MODE" == "unsigned" && -z "$PRE" ]] && fail "refusing to publish UNSIGNED Windows installers in a normal release (set ICINNY_WIN_SIGN_ENV, or use --prerelease)"
+  fi
+fi
 
 # --- signing material ----------------------------------------------------------
 # ALLOW_ADHOC=1 lets a build fall back to ad-hoc signing when the Developer ID
@@ -63,8 +82,15 @@ if [[ "$SIGN_MODE" == "adhoc" ]]; then
   [[ -n "$TEST" ]] && fail "--test requires Developer ID signing (ad-hoc not allowed for a test build)"
 fi
 
-# 1. What's the newest Cinny release, and what are we shipping?
-LATEST_TAG=$(gh release list -R cinnyapp/cinny --limit 1 --exclude-drafts --exclude-pre-releases --json tagName -q '.[0].tagName') || fail "cannot query cinny releases"
+# 1. Which Cinny release do we build? Pinned in the `cinny-tag` file: Cinny 5
+#    removed the code our add-ons hook into (sign-in for OAuth-only servers,
+#    notifications, Dock badge, Sections), so releases stay on the pinned tag
+#    until those are ported. CINNY_TAG in the environment overrides the file.
+PIN_FILE="$ROOT/cinny-tag"
+LATEST_TAG="${CINNY_TAG:-$(tr -d '[:space:]' < "$PIN_FILE" 2>/dev/null || true)}"
+[[ "$LATEST_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "cinny-tag must hold a Cinny release tag like v4.12.8 (got '$LATEST_TAG')"
+UPSTREAM_TAG=$(gh release list -R cinnyapp/cinny --limit 1 --exclude-drafts --exclude-pre-releases --json tagName -q '.[0].tagName' 2>/dev/null || true)
+[[ -n "$UPSTREAM_TAG" && "$UPSTREAM_TAG" != "$LATEST_TAG" ]] && echo "NOTE: building pinned Cinny $LATEST_TAG; newest upstream release is $UPSTREAM_TAG (not used)"
 LATEST_VER="${LATEST_TAG#v}"
 # GitHub token with Contents write on $GH_REPO, supplied by the caller's
 # environment (never stored in this repo). Only used for the GitHub calls below.
@@ -125,8 +151,15 @@ git -C "$WEB" checkout -q -f -- .   # leave the source tree clean
 # 3. Package the shell.
 rm -rf web && cp -R "$WEB/dist" web && node scripts/patch-config.js >/dev/null
 # build-info.json carries version, build and the (configurable) feed URL.
+# With --win it also carries winPublisher (the Windows updater's publisher gate;
+# empty for unsigned builds). The Mac-only line below is unchanged.
+if [[ -n "$WIN" ]]; then
+  node -e "require('fs').writeFileSync('build-info.json', JSON.stringify({version:process.argv[1],build:+process.argv[2],feedUrl:process.argv[3],winPublisher:process.argv[4]})+'\n')" \
+    "$LATEST_VER" "$BUILD" "$FEED_URL" "$WIN_PUBLISHER"
+else
 node -e "require('fs').writeFileSync('build-info.json', JSON.stringify({version:process.argv[1],build:+process.argv[2],feedUrl:process.argv[3]})+'\n')" \
   "$LATEST_VER" "$BUILD" "$FEED_URL"
+fi
 node -e "const p=require('./package.json');p.version='$LATEST_VER';require('fs').writeFileSync('package.json',JSON.stringify(p,null,2)+'\n')"
 rm -rf release
 CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac --arm64 --dir >/tmp/cinny-builder.log 2>&1 || fail "electron-builder (see /tmp/cinny-builder.log)"
@@ -191,7 +224,17 @@ SHA=$(shasum -a 256 "release/$ZIP" | cut -d' ' -f1)
 if [[ -n "$TEST" ]]; then
   mkdir -p "$PUB"
   cp "release/$ZIP" "$PUB/$ZIP"
-  echo "TEST_BUILD: iCinny $LATEST_VER build $BUILD (signed+notarized+stapled, Electron $ELECTRON_VER) → $PUB/$ZIP  sha256=$SHA  (nothing published)"
+  WIN_NOTE=""
+  if [[ -n "$WIN" ]]; then
+    # One NSIS installer per architecture, signed via the hook when configured.
+    WIN_OUT="$(bash scripts/release-win.sh --version "$LATEST_VER" --build "$BUILD" --out "$PUB" --test | tee /dev/stderr)" \
+      || fail "Windows build (see above)"
+    while read -r _ F; do
+      WIN_NOTE="$WIN_NOTE  + $F sha256=$(shasum -a 256 "$F" | cut -d' ' -f1)"
+    done < <(printf '%s\n' "$WIN_OUT" | grep '^WIN_ASSET ')
+    printf '%s\n' "$WIN_OUT" | grep -q '^WIN_SIGNED yes' && WIN_NOTE="$WIN_NOTE (Windows installers signed)" || WIN_NOTE="$WIN_NOTE (Windows installers UNSIGNED)"
+  fi
+  echo "TEST_BUILD: iCinny $LATEST_VER build $BUILD (signed+notarized+stapled, Electron $ELECTRON_VER) → $PUB/$ZIP  sha256=$SHA  (nothing published)$WIN_NOTE"
   exit 0
 fi
 
@@ -216,9 +259,26 @@ BODY="Signed and notarized macOS app (Apple Silicon).
 $NOTES
 
 Built from Cinny $LATEST_TAG (https://github.com/cinnyapp/cinny, AGPL-3.0); shell source in this repo."
+WIN_ASSETS=()
+if [[ -n "$WIN" ]]; then
+  WIN_OUT="$(bash scripts/release-win.sh --version "$LATEST_VER" --build "$BUILD" --out release/win-assets \
+    --tag "$TAG" --repo "$GH_REPO" --key "$KEY" --notes "$NOTES" --electron "$ELECTRON_VER" | tee /dev/stderr)" \
+    || fail "Windows build (see above)"
+  while read -r _ F; do WIN_ASSETS+=("$F"); done < <(printf '%s\n' "$WIN_OUT" | grep '^WIN_ASSET ')
+  (( ${#WIN_ASSETS[@]} == 6 )) || fail "expected 6 Windows assets, got ${#WIN_ASSETS[@]}"
+  if printf '%s\n' "$WIN_OUT" | grep -q '^WIN_SIGNED yes'; then
+    WIN_SIGN_TEXT="The installers are code-signed."
+  else
+    [[ -n "$PRE" ]] || fail "refusing to publish UNSIGNED Windows installers in a normal release"
+    WIN_SIGN_TEXT="These test installers are **not code-signed**, so Windows SmartScreen shows \"Windows protected your PC\": click **More info → Run anyway**."
+  fi
+  BODY="$BODY
+
+**Windows:** \`iCinny-win-x64-setup.exe\` (most PCs) or \`iCinny-win-arm64-setup.exe\` (ARM PCs, e.g. Snapdragon) → run it; installs for the current user, no admin needed. Installed copies update themselves. $WIN_SIGN_TEXT"
+fi
 ghk release create "$TAG" -R "$GH_REPO" --title "iCinny $LATEST_VER (build $BUILD)" --notes "$BODY" \
   $REL_FLAG \
-  "release/$ZIP" "release/$STABLE_ZIP" "release/latest.json" >/dev/null || fail "gh release create $TAG"
+  "release/$ZIP" "release/$STABLE_ZIP" "release/latest.json" ${WIN_ASSETS[@]+"${WIN_ASSETS[@]}"} >/dev/null || fail "gh release create $TAG"
 
 # 7. Verify what clients will actually see (downloaded back from GitHub).
 CHECK_URL="$FEED_URL"; [[ -n "$PRE" ]] && CHECK_URL="https://github.com/$GH_REPO/releases/download/$TAG/latest.json"
@@ -228,6 +288,19 @@ done
 [[ "${OK:-}" == "1" ]] || fail "published feed does not match ($CHECK_URL)"
 GOT=$(curl -sfL --max-time 600 "$ZIP_URL" | shasum -a 256 | cut -d' ' -f1)
 [[ "$GOT" == "$SHA" ]] || fail "downloaded zip sha mismatch ($GOT)"
+if [[ -n "$WIN" ]]; then
+  for ARCH in x64 arm64; do
+    WSHA=$(node -p "require('./release/win-assets/latest-win-$ARCH.json').sha256")
+    WFEED="${CHECK_URL%/latest.json}/latest-win-$ARCH.json"
+    WOK=""
+    for i in 1 2 3 4 5 6; do
+      curl -sfL --max-time 20 "$WFEED" | grep -q "\"sha256\": \"$WSHA\"" && WOK=1 && break; sleep 10
+    done
+    [[ "$WOK" == "1" ]] || fail "published Windows feed does not match ($WFEED)"
+    WGOT=$(curl -sfL --max-time 600 "https://github.com/$GH_REPO/releases/download/$TAG/iCinny-win-$ARCH-setup.exe" | shasum -a 256 | cut -d' ' -f1)
+    [[ "$WGOT" == "$WSHA" ]] || fail "downloaded Windows $ARCH installer sha mismatch ($WGOT)"
+  done
+fi
 
 git add build-info.json package.json package-lock.json >/dev/null 2>&1 && git commit -qm "release iCinny $LATEST_VER build $BUILD (Electron $ELECTRON_VER)" >/dev/null 2>&1 || true
 echo "RELEASED${PRE:+ (PRE-RELEASE)}: iCinny $LATEST_VER build $BUILD, Electron $ELECTRON_VER ($REASON) → https://github.com/$GH_REPO/releases/tag/$TAG"
