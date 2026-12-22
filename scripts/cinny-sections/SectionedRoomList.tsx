@@ -42,12 +42,15 @@ import { mDirectAtom } from '../../state/mDirectList';
 import { allRoomsAtom } from '../../state/room-list/roomList';
 import { roomToParentsAtom } from '../../state/room/roomToParents';
 import {
+  CHATS_TAG,
   DisplaySection,
   HOME_SPACE_ID,
   assignRooms,
   canMoveSection,
+  homeListRooms,
   roomsInSpace,
   sectionCategoryId,
+  sectionsForList,
   SettingsContent,
   visibleSections,
 } from './sectionsLogic';
@@ -69,7 +72,14 @@ import { DeleteSectionDialog, SectionNameDialog } from './SectionDialogs';
 const ROOM_DRAG_KEY = 'roomSectionsRoomId';
 
 type Row =
-  | { type: 'header'; key: string; section: DisplaySection; categoryId: string; first: boolean }
+  | {
+      type: 'header';
+      key: string;
+      section: DisplaySection;
+      categoryId: string;
+      first: boolean;
+      visibleTags: string[];
+    }
   | { type: 'room'; key: string; roomId: string };
 
 function DraggableRoom({ roomId, children }: { roomId: string; children: React.ReactNode }) {
@@ -99,32 +109,39 @@ function DraggableRoom({ roomId, children }: { roomId: string; children: React.R
 type SectionMenuProps = {
   section: DisplaySection;
   settings: SettingsContent | undefined;
+  /** Section tags shown in this list; Move Up/Down step over the others. */
+  visibleTags: string[];
   requestClose: () => void;
   onRename: () => void;
   onDelete: () => void;
 };
 const SectionMenu = React.forwardRef<HTMLDivElement, SectionMenuProps>(
-  ({ section, settings, requestClose, onRename, onDelete }, ref) => {
+  ({ section, settings, visibleTags, requestClose, onRename, onDelete }, ref) => {
     const mx = useMatrixClient();
     const move = (direction: -1 | 1) => {
       requestClose();
-      moveSection(mx, section.tag, direction).catch(() => undefined);
+      moveSection(mx, section.tag, direction, visibleTags).catch(() => undefined);
     };
-    const canUp = canMoveSection(settings, section.tag, -1);
-    const canDown = canMoveSection(settings, section.tag, 1);
+    const isVisible = (t: string) => visibleTags.includes(t);
+    const canUp = canMoveSection(settings, section.tag, -1, isVisible);
+    const canDown = canMoveSection(settings, section.tag, 1, isVisible);
+    // People (Element's DM section) can only be moved; it has no name or tag to edit.
+    const custom = section.kind === 'custom';
     return (
       <Menu ref={ref} style={{ maxWidth: '12rem', width: '100vw' }} data-room-sections-menu="">
         <Box direction="Column" gap="100" style={{ padding: config.space.S100 }}>
-          <MenuItem
-            size="300"
-            radii="300"
-            onClick={onRename}
-            after={<Icon size="100" src={Icons.Pencil} />}
-          >
-            <Text style={{ flexGrow: 1 }} as="span" size="T300" truncate>
-              Rename
-            </Text>
-          </MenuItem>
+          {custom && (
+            <MenuItem
+              size="300"
+              radii="300"
+              onClick={onRename}
+              after={<Icon size="100" src={Icons.Pencil} />}
+            >
+              <Text style={{ flexGrow: 1 }} as="span" size="T300" truncate>
+                Rename
+              </Text>
+            </MenuItem>
+          )}
           <MenuItem
             size="300"
             radii="300"
@@ -148,21 +165,23 @@ const SectionMenu = React.forwardRef<HTMLDivElement, SectionMenuProps>(
             </Text>
           </MenuItem>
         </Box>
-        <Line variant="Surface" size="300" />
-        <Box direction="Column" gap="100" style={{ padding: config.space.S100 }}>
-          <MenuItem
-            size="300"
-            radii="300"
-            variant="Critical"
-            fill="None"
-            onClick={onDelete}
-            after={<Icon size="100" src={Icons.Delete} />}
-          >
-            <Text style={{ flexGrow: 1 }} as="span" size="T300" truncate>
-              Delete Section
-            </Text>
-          </MenuItem>
-        </Box>
+        {custom && <Line variant="Surface" size="300" />}
+        {custom && (
+          <Box direction="Column" gap="100" style={{ padding: config.space.S100 }}>
+            <MenuItem
+              size="300"
+              radii="300"
+              variant="Critical"
+              fill="None"
+              onClick={onDelete}
+              after={<Icon size="100" src={Icons.Delete} />}
+            >
+              <Text style={{ flexGrow: 1 }} as="span" size="T300" truncate>
+                Delete Section
+              </Text>
+            </MenuItem>
+          </Box>
+        )}
       </Menu>
     );
   }
@@ -174,6 +193,7 @@ type SectionHeaderProps = {
   closed: boolean;
   first: boolean;
   settings: SettingsContent | undefined;
+  visibleTags: string[];
   onToggle: MouseEventHandler<HTMLButtonElement>;
 };
 function SectionHeader({
@@ -182,31 +202,39 @@ function SectionHeader({
   closed,
   first,
   settings,
+  visibleTags,
   onToggle,
 }: SectionHeaderProps) {
   const mx = useMatrixClient();
+  const mDirects = useAtomValue(mDirectAtom);
   const dropRef = useRef<HTMLDivElement>(null);
   const [dropOver, setDropOver] = useState(false);
   const [menuAnchor, setMenuAnchor] = useState<RectCords>();
   const [dialog, setDialog] = useState<'rename' | 'delete'>();
+  const people = section.kind === 'people';
 
   useEffect(() => {
     const el = dropRef.current;
     if (!el) return undefined;
+    // People has no tag of its own: dropping a DM there clears its section tags
+    // (it then shows in People, as Element decides); other rooms can't go there.
+    const accepts = (roomId: unknown) =>
+      typeof roomId === 'string' && (!people || mDirects.has(roomId));
     return dropTargetForElements({
       element: el,
-      canDrop: ({ source }) => typeof source.data[ROOM_DRAG_KEY] === 'string',
+      canDrop: ({ source }) => accepts(source.data[ROOM_DRAG_KEY]),
       onDragEnter: () => setDropOver(true),
       onDragLeave: () => setDropOver(false),
       onDrop: ({ source }) => {
         setDropOver(false);
         const roomId = source.data[ROOM_DRAG_KEY] as string;
-        moveRoomToSection(mx, roomId, section.tag).catch(() => undefined);
+        moveRoomToSection(mx, roomId, people ? CHATS_TAG : section.tag).catch(() => undefined);
       },
     });
-  }, [mx, section.tag]);
+  }, [mx, section.tag, people, mDirects]);
 
   const custom = section.kind === 'custom';
+  const hasMenu = custom || people;
 
   return (
     <div style={{ paddingTop: first ? undefined : config.space.S400 }}>
@@ -224,7 +252,7 @@ function SectionHeader({
             {section.name}
           </RoomNavCategoryButton>
         </Box>
-        {custom && (
+        {hasMenu && (
           <IconButton
             size="300"
             radii="300"
@@ -239,7 +267,7 @@ function SectionHeader({
           </IconButton>
         )}
       </NavCategoryHeader>
-      {custom && (
+      {hasMenu && (
         <PopOut
           anchor={menuAnchor}
           position="Bottom"
@@ -260,6 +288,7 @@ function SectionHeader({
               <SectionMenu
                 section={section}
                 settings={settings}
+                visibleTags={visibleTags}
                 requestClose={() => setMenuAnchor(undefined)}
                 onRename={() => {
                   setMenuAnchor(undefined);
@@ -313,10 +342,20 @@ export function SectionedRoomList({
 }: SectionedRoomListProps) {
   const mx = useMatrixClient();
   const settings = useSectionSettings();
-  const sections = useDisplaySections();
+  const displaySections = useDisplaySections();
+  const sections = useMemo(
+    () => sectionsForList(displaySections, spaceKey),
+    [displaySections, spaceKey]
+  );
   const tagsVersion = useRoomTagsVersion();
   const spaceExists = useSpaceExists();
   const mDirects = useAtomValue(mDirectAtom);
+  const allRooms = useAtomValue(allRoomsAtom);
+  // Home also lists the joined DMs (Element's People section); spaces don't.
+  const listRooms = useMemo(
+    () => (spaceKey === HOME_SPACE_ID ? homeListRooms(rooms, allRooms, mDirects) : rooms),
+    [rooms, allRooms, mDirects, spaceKey]
+  );
   const selectedRoomId = useSelectedRoom();
   const roomToUnread = useAtomValue(roomToUnreadAtom);
   const notificationPreferences = useRoomsNotificationPreferencesContext();
@@ -332,14 +371,21 @@ export function SectionedRoomList({
   };
 
   const rows = useMemo(() => {
-    const byTag = assignRooms(rooms, (id) => getRoomTags(mx.getRoom(id)), sections);
+    const byTag = assignRooms(
+      listRooms,
+      (id) => getRoomTags(mx.getRoom(id)),
+      sections,
+      (id) => mDirects.has(id)
+    );
     const out: Row[] = [];
-    visibleSections(sections, byTag, spaceKey, spaceExists).forEach((section) => {
+    const visible = visibleSections(sections, byTag, spaceKey, spaceExists);
+    const visibleTags = visible.map((s) => s.tag);
+    visible.forEach((section) => {
       const all = byTag.get(section.tag) ?? [];
       const categoryId = sectionCategoryId(spaceKey, section.tag);
       const closed = closedCategories.has(categoryId);
       // Same as Cinny's Rooms category: A-Z when open; when closed, only unread
-      // or selected rooms, by activity.
+      // or selected rooms, by activity. People sorts the same way as Chats.
       let list = [...all].sort(closed ? factoryRoomIdByActivity(mx) : factoryRoomIdByAtoZ(mx));
       if (closed) list = list.filter((id) => roomToUnread.has(id) || id === selectedRoomId);
       out.push({
@@ -348,6 +394,7 @@ export function SectionedRoomList({
         section,
         categoryId,
         first: out.length === 0,
+        visibleTags,
       });
       list.forEach((roomId) => out.push({ type: 'room', key: `r:${roomId}`, roomId }));
     });
@@ -356,7 +403,8 @@ export function SectionedRoomList({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     mx,
-    rooms,
+    listRooms,
+    mDirects,
     sections,
     spaceKey,
     spaceExists,
@@ -405,6 +453,7 @@ export function SectionedRoomList({
                   closed={closedCategories.has(row.categoryId)}
                   first={row.first}
                   settings={settings}
+                  visibleTags={row.visibleTags}
                   onToggle={handleCategoryClick}
                 />
               </VirtualTile>
@@ -431,6 +480,16 @@ export function SectionedRoomList({
       </NavCategory>
     </SectionSpaceContext.Provider>
   );
+}
+
+/**
+ * Whether the user has a joined DM. Home lists DMs (People), so it is not
+ * empty when there are DMs but no other Home rooms.
+ */
+export function useHasHomeDirects(): boolean {
+  const mDirects = useAtomValue(mDirectAtom);
+  const allRooms = useAtomValue(allRoomsAtom);
+  return useMemo(() => allRooms.some((id) => mDirects.has(id)), [allRooms, mDirects]);
 }
 
 /**

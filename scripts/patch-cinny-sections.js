@@ -12,7 +12,10 @@
 //   Home.tsx        - the sectioned list replaces the single "Rooms" category
 //                     (the stock block stays in the file, never rendered, so
 //                     the anchors stay small) and "New Section" joins the Home
-//                     options menu.
+//                     options menu. Home is not "empty" while there are DMs,
+//                     because Home lists them (Element's People section).
+//   home/RoomProvider.tsx - Home's room route also opens joined DMs (rendered
+//                     as DMs), so a DM clicked in People keeps the Home list.
 //   Space.tsx       - the same for a space: the sectioned list (the space's
 //                     rooms, sub-spaces included) replaces the sub-space
 //                     category list, and "New Section" joins the space menu.
@@ -34,6 +37,7 @@ const MARK = '/* cinny-electron:sections */';
 const f = (rel) => path.join(cinnyDir, rel);
 
 const HOME = 'src/app/pages/client/home/Home.tsx';
+const HOME_ROOM_PROVIDER = 'src/app/pages/client/home/RoomProvider.tsx';
 const ROOM_NAV_ITEM = 'src/app/features/room-nav/RoomNavItem.tsx';
 const SPACE = 'src/app/pages/client/space/Space.tsx';
 
@@ -48,7 +52,16 @@ ${MARK}
 import {
   SectionedRoomList,
   NewSectionMenuItem,
+  useHasHomeDirects,
 } from '../../../features/room-sections/SectionedRoomList';
+`,
+  },
+  {
+    file: HOME,
+    name: 'Home is not empty when it has DMs (People section)',
+    find: `  const noRoomToDisplay = rooms.length === 0;\n`,
+    replace: `  const hasHomeDirects = useHasHomeDirects(); ${MARK}
+  const noRoomToDisplay = rooms.length === 0 && !hasHomeDirects;
 `,
   },
   {
@@ -98,6 +111,29 @@ import {
             )}
           </Box>
         </PageNavContent>`,
+  },
+  {
+    file: HOME_ROOM_PROVIDER,
+    name: 'import the Home DM check',
+    find: `import { useSearchParamsViaServers } from '../../../hooks/router/useSearchParamsViaServers';\n`,
+    replace: `import { useSearchParamsViaServers } from '../../../hooks/router/useSearchParamsViaServers';
+${MARK}
+import { useIsHomeDirectRoom } from '../../../features/room-sections/sectionsState';
+`,
+  },
+  {
+    file: HOME_ROOM_PROVIDER,
+    name: 'Home route opens DMs listed in People',
+    find: `  if (!room || !rooms.includes(room.roomId)) {\n`,
+    replace: `  const homeDirect = useIsHomeDirectRoom(room);
+  if (!room || (!rooms.includes(room.roomId) && !homeDirect)) {
+`,
+  },
+  {
+    file: HOME_ROOM_PROVIDER,
+    name: 'a DM opened from Home renders as a DM',
+    find: `<IsDirectRoomProvider value={false}>{children}</IsDirectRoomProvider>`,
+    replace: `<IsDirectRoomProvider value={homeDirect}>{children}</IsDirectRoomProvider>`,
   },
   {
     file: ROOM_NAV_ITEM,

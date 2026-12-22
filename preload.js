@@ -5,6 +5,22 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 let gotCount = false;
 
+// Back/forward state for this window, pushed by main after every navigation.
+// Kept here so a listener registered late (the header bar is injected after
+// dom-ready) still gets the current state at once.
+let navState = { back: false, forward: false };
+const navListeners = new Set();
+ipcRenderer.on('nav:state', (_e, s) => {
+  navState = { back: !!(s && s.back), forward: !!(s && s.forward) };
+  navListeners.forEach((fn) => {
+    try {
+      fn({ ...navState });
+    } catch {
+      /* ignore listener errors */
+    }
+  });
+});
+
 // Listeners the page registers for OAuth progress ("Finish signing in in your
 // browser…"). Kept in the preload so the page gets a plain callback, not an
 // ipcRenderer handle.
@@ -23,6 +39,29 @@ contextBridge.exposeInMainWorld('cinnyShell', {
   setBadge(count, highlight) {
     gotCount = true;
     ipcRenderer.send('badge', { count: Number(count) || 0, highlight: !!highlight });
+  },
+
+  // Back / forward for this window (header-bar arrows, Mac mouse buttons 3/4,
+  // and the Windows typing rule). The shell checks the sender and only ever
+  // moves within this window's own cinny://app history.
+  nav: {
+    go(dir) {
+      if (dir === 'back' || dir === 'forward') ipcRenderer.send('nav:go', dir);
+    },
+    setEditable(on) {
+      ipcRenderer.send('nav:editable', on === true);
+    },
+    // fn({ back, forward }) now and after every navigation. Returns unsubscribe.
+    onState(fn) {
+      if (typeof fn !== 'function') return () => {};
+      navListeners.add(fn);
+      try {
+        fn({ ...navState });
+      } catch {
+        /* ignore listener errors */
+      }
+      return () => navListeners.delete(fn);
+    },
   },
 
   // OAuth sign-in for OAuth-only (MAS) homeservers. Each call returns the

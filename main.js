@@ -16,6 +16,8 @@ const updater = require('./updater');
 const P = require('./profiles');
 const oauth = require('./oauth');
 const profileBar = require('./profile-bar');
+const unreadStyle = require('./unread-style');
+const NAV = require('./nav-history');
 const W = require('./win-shell');
 
 // Windows-only behaviour (tray, taskbar overlay, caption buttons, X hides) is
@@ -304,6 +306,8 @@ function openProfileWindow(slug) {
   // Per-window notification tag + header bar; re-applied on each load.
   win.webContents.on('dom-ready', () => applyNotificationTag(win, slug));
   win.webContents.on('dom-ready', () => applyProfileBar(win, slug));
+  // Unread rooms stand out in the room list (unread-style.js); every platform.
+  win.webContents.on('dom-ready', () => win.webContents.insertCSS(unreadStyle.CSS).catch(() => {}));
 
   // External links → default browser, never a new Electron window.
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -328,14 +332,104 @@ function openProfileWindow(slug) {
   const wcId = win.webContents.id;
   win.on('closed', () => {
     badgeCounts.delete(wcId);
+    editableFocus.delete(wcId);
     refreshBadge();
     wcToSlug.delete(wcId);
     if (windows.get(slug) === win) windows.delete(slug);
   });
 
   if (IS_WIN) setupWindowsWindow(win, slug);
+  setupNavigation(win);
 
   return win;
+}
+
+// --- Back / forward (per window; rules in nav-history.js) --------------------
+// Each profile window has its own webContents history (Cinny's router pushes
+// an entry per room/DM/page). Navigation is history-only and never leaves
+// cinny://app.
+const editableFocus = new Map(); // webContents.id -> focus is in an editable element
+
+function historyOf(wc) {
+  const h = wc.navigationHistory;
+  const urls = [];
+  const n = h.length();
+  for (let i = 0; i < n; i++) {
+    const entry = h.getEntryAtIndex(i);
+    urls.push(entry ? entry.url : '');
+  }
+  return { urls, active: h.getActiveIndex() };
+}
+
+function navigateWindow(win, dir) {
+  if (!win || win.isDestroyed()) return;
+  const wc = win.webContents;
+  const { urls, active } = historyOf(wc);
+  const t = NAV.targetIndex(urls, active, dir);
+  if (t >= 0) wc.navigationHistory.goToIndex(t);
+}
+
+function pushNavState(win) {
+  if (!win || win.isDestroyed()) return;
+  const { urls, active } = historyOf(win.webContents);
+  win.webContents.send('nav:state', NAV.navState(urls, active));
+}
+
+// The focused profile window (menu items act on it; no-op for other windows).
+function navigateFocused(dir) {
+  const w = BrowserWindow.getFocusedWindow();
+  if (w && wcToSlug.has(w.webContents.id)) navigateWindow(w, dir);
+}
+
+function setupNavigation(win) {
+  const wc = win.webContents;
+  const wcId = wc.id;
+  const src = NAV.inputSources(process.platform);
+  const push = () => pushNavState(win);
+  wc.on('did-navigate', push);
+  wc.on('did-navigate-in-page', push);
+  wc.on('dom-ready', () => {
+    wc.executeJavaScript(NAV.pageScript(process.platform), true).catch(() => {});
+    push();
+  });
+  // macOS trackpad (only with the "Swipe between pages" three-finger setting).
+  if (src.swipe) {
+    win.on('swipe', (_e, direction) => {
+      const dir = NAV.swipeAction(direction);
+      if (dir) navigateWindow(win, dir);
+    });
+  }
+  // Windows/Linux mouse back/forward buttons (macOS: the page listener).
+  if (src.appCommand) {
+    win.on('app-command', (e, cmd) => {
+      const dir = NAV.appCommandAction(cmd);
+      if (!dir) return;
+      e.preventDefault();
+      navigateWindow(win, dir);
+    });
+  }
+  // Windows/Linux keys: the menu bar is hidden and its Back/Forward
+  // accelerators are display-only, so this is the single key handler.
+  if (src.beforeInput) {
+    wc.on('before-input-event', (e, input) => {
+      const dir = NAV.keyAction(input, { platform: process.platform, editableFocused: !!editableFocus.get(wcId) });
+      if (!dir) return;
+      e.preventDefault();
+      navigateWindow(win, dir);
+    });
+  }
+}
+
+function setupNavigationIpc() {
+  ipcMain.on('nav:go', (e, dir) => {
+    if (dir !== 'back' && dir !== 'forward') return;
+    const win = senderWindow(e);
+    if (win) navigateWindow(win, dir);
+  });
+  ipcMain.on('nav:editable', (e, on) => {
+    if (!senderWindow(e)) return;
+    editableFocus.set(e.sender.id, on === true);
+  });
 }
 
 // --- Dock badge (sum across windows) ---------------------------------------
@@ -769,6 +863,7 @@ function buildMenuTemplate() {
     closeWindow: hideFocusedWindow,
     quit: () => app.quit(),
     cycleWindows,
+    navigate: navigateFocused,
     profileWindowItems: () => profileWindowItems(isProfileVisible),
   });
 }
@@ -850,6 +945,7 @@ app.whenReady().then(() => {
   setupBadge();
   setupProfileIpc();
   setupOAuth();
+  setupNavigationIpc();
   rebuildMenu();
   updateAboutPanel();
   if (IS_WIN) {

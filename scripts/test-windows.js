@@ -126,6 +126,7 @@ function ctx() {
     closeWindow: fn('close'),
     quit: fn('quit'),
     cycleWindows: fn('cycle'),
+    navigate: (d) => calls.push('nav:' + d),
     profilesMenu: () => ({ label: 'Profiles', submenu: [{ label: 'Work' }] }),
     profileWindowItems: () => [{ label: 'iCinny', type: 'checkbox' }, { label: 'Work', type: 'checkbox' }],
     deleteProfileItem: () => null,
@@ -142,8 +143,26 @@ test('menuTemplate darwin: the Mac menu is the app menu, Edit, View, Profiles, W
     'hide', 'hideOthers', 'unhide', 'separator', 'quit',
   ]);
   assert.deepStrictEqual(labelsOf(find(tpl, 'View')), [
+    'Back', 'Forward', 'separator',
     'reload', 'forceReload', 'toggleDevTools', 'separator', 'resetZoom', 'zoomIn', 'zoomOut', 'separator', 'togglefullscreen',
   ]);
+  const view = find(tpl, 'View').submenu;
+  assert.strictEqual(view[0].accelerator, 'Cmd+[');
+  assert.strictEqual(view[1].accelerator, 'Cmd+]');
+});
+
+test('menuTemplate: View → Back / Forward act through ctx.navigate on both platforms', () => {
+  for (const platform of ['darwin', 'win32']) {
+    const c = ctx();
+    const view = W.menuTemplate(platform, c).find((m) => /View/.test(m.label || '')).submenu;
+    view[0].click();
+    view[1].click();
+    assert.deepStrictEqual(c.calls, ['nav:back', 'nav:forward'], platform);
+    if (platform === 'win32') {
+      assert.strictEqual(view[0].accelerator, 'Alt+Left');
+      assert.strictEqual(view[0].registerAccelerator, false);
+    }
+  }
 });
 
 test('menuTemplate win32: File, Edit, View, Window, Help with Windows items', () => {
@@ -320,7 +339,7 @@ test('barScript win32: caption-button padding, ☰ button, reports the tint to t
 });
 
 // Runs a bar script against a tiny fake DOM; returns what it told the shell.
-function runBar(js) {
+function runBar(js, opts) {
   const els = {};
   const mk = (tag) => {
     const el = {
@@ -333,6 +352,8 @@ function runBar(js) {
     return el;
   };
   const calls = [];
+  const navCalls = [];
+  const stateListeners = [];
   const document = {
     head: mk('head'), body: mk('body'), documentElement: mk('html'),
     getElementById: (id) => els[id] || null,
@@ -343,9 +364,14 @@ function runBar(js) {
     cinnyShell: {
       setTitleBarColors: (t) => calls.push(['colors', t]),
       popupMenu: (x, y) => calls.push(['menu', x, y]),
+      nav: {
+        go: (d) => navCalls.push(d),
+        onState: (fn) => { stateListeners.push(fn); return () => {}; },
+      },
     },
     matchMedia: () => ({ matches: true, addEventListener() {} }),
   };
+  if (opts && opts.noShell) delete window.cinnyShell;
   const ctx = vm.createContext({
     window, document,
     getComputedStyle: () => ({ backgroundColor: 'rgb(26, 26, 26)' }),
@@ -353,7 +379,11 @@ function runBar(js) {
     requestAnimationFrame: () => {}, setInterval: () => {},
   });
   vm.runInContext(js, ctx);
-  return { els, calls, again: (more) => vm.runInContext(more, ctx) };
+  return {
+    els, calls, navCalls, stateListeners,
+    again: (more) => vm.runInContext(more, ctx),
+    pushState: (s) => stateListeners.forEach((fn) => fn(s)),
+  };
 }
 
 test('barScript win32 (run): label in its own span, ☰ opens the menu, tint sent once', () => {
@@ -369,16 +399,69 @@ test('barScript win32 (run): label in its own span, ☰ opens the menu, tint sen
   // does not resend an unchanged tint; a new colour is sent.
   again(profileBar.barScript('red', 'Home', { platform: 'win32' }));
   assert.strictEqual(els['icinny-profile-label'].textContent, 'Home');
-  assert.strictEqual(els['icinny-profile-bar'].children.length, 2);
+  // ☰, the back/forward group, the label — still 3 after re-applying.
+  assert.strictEqual(els['icinny-profile-bar'].children.length, 3);
   assert.strictEqual(calls.length, 2);
   again(profileBar.barScript('green', 'Home', { platform: 'win32' }));
   assert.deepStrictEqual(calls[2][0], 'colors');
   assert.notStrictEqual(calls[2][1], 'rgb(89,33,37)');
 });
 
-test('barScript darwin (run): label is the bar text, nothing sent to the shell', () => {
+test('barScript darwin (run): label in its own span, nothing sent to the shell', () => {
   const { els, calls } = runBar(profileBar.barScript('red', 'Work'));
-  assert.strictEqual(els['icinny-profile-bar'].textContent, 'Work');
+  assert.strictEqual(els['icinny-profile-label'].textContent, 'Work');
   assert.strictEqual(els['icinny-menu-button'], undefined);
   assert.deepStrictEqual(calls, []);
+});
+
+// --- Back / forward arrows in the bar ------------------------------------------------
+for (const platform of ['darwin', 'win32']) {
+  test(`barScript ${platform} (run): ← → buttons, disabled until the shell says otherwise`, () => {
+    const opts = platform === 'win32' ? { platform } : undefined;
+    const bar = runBar(profileBar.barScript('blue', 'Work', opts));
+    const back = bar.els['icinny-nav-back'];
+    const fwd = bar.els['icinny-nav-forward'];
+    assert.ok(back && fwd, 'both arrows exist');
+    assert.strictEqual(back.title, 'Back');
+    assert.strictEqual(fwd.title, 'Forward');
+    assert.strictEqual(back.attrs['aria-label'], 'Back');
+    assert.strictEqual(fwd.attrs['aria-label'], 'Forward');
+    assert.strictEqual(back.type, 'button');
+    assert.ok(back.disabled && fwd.disabled, 'greyed out before any state arrives');
+    // The shell pushes per-window state.
+    assert.strictEqual(bar.stateListeners.length, 1);
+    bar.pushState({ back: true, forward: false });
+    assert.strictEqual(back.disabled, false);
+    assert.strictEqual(fwd.disabled, true);
+    assert.strictEqual(fwd.attrs['aria-disabled'], 'true');
+    assert.strictEqual(back.attrs['aria-disabled'], 'false');
+    back.listeners.click();
+    fwd.listeners.click();
+    assert.deepStrictEqual(bar.navCalls, ['back', 'forward']);
+    // Re-applying the bar (profile edit) does not add buttons or a second listener.
+    bar.again(profileBar.barScript('red', 'Home', opts));
+    assert.strictEqual(bar.stateListeners.length, 1);
+    assert.strictEqual(bar.els['icinny-nav'].children.length, 2);
+  });
+}
+
+test('barScript: arrows sit right of the Mac traffic lights / next to ☰ on Windows, never drag', () => {
+  const mac = profileBar.barScript('blue', 'Work');
+  const win = profileBar.barScript('blue', 'Work', { platform: 'win32' });
+  // Traffic lights: x=12, three 14px buttons 6px apart → end at 64px.
+  assert.ok(profileBar.NAV_LEFT.darwin >= 72, 'clear of the traffic lights');
+  assert.ok(mac.includes(`left:${profileBar.NAV_LEFT.darwin}px`));
+  // ☰ is 4px + 32px wide.
+  assert.ok(profileBar.NAV_LEFT.win32 >= 36);
+  assert.ok(win.includes(`left:${profileBar.NAV_LEFT.win32}px`));
+  for (const js of [mac, win]) {
+    assert.match(js, /#icinny-nav button\{[^}]*-webkit-app-region:no-drag/);
+    assert.match(js, /#icinny-nav button:disabled\{[^}]*opacity/);
+  }
+});
+
+test('barScript (run): without the shell bridge the arrows stay disabled and clicks are safe', () => {
+  const bar = runBar(profileBar.barScript('blue', 'Work'), { noShell: true });
+  assert.ok(bar.els['icinny-nav-back'].disabled);
+  bar.els['icinny-nav-back'].listeners.click();
 });

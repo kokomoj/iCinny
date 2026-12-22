@@ -2,8 +2,10 @@
 // sectionsLogic.ts; this file only reads/writes account data and room tags.
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { MatrixClient, Room, RoomEvent } from 'matrix-js-sdk';
+import { useAtomValue } from 'jotai';
 import { useMatrixClient } from '../../hooks/useMatrixClient';
 import { useAccountData } from '../../hooks/useAccountData';
+import { mDirectAtom } from '../../state/mDirectList';
 import {
   HOME_SPACE_ID,
   SETTINGS_EVENT_TYPE,
@@ -107,8 +109,33 @@ export const useSpaceExists = (): ((spaceId: string) => boolean) => {
 export const renameSection = (mx: MatrixClient, tag: string, name: string) =>
   enqueue(() => writeSettings(mx, renameSectionContent(readSettings(mx), tag, name)));
 
-export const moveSection = (mx: MatrixClient, tag: string, direction: -1 | 1) =>
-  enqueue(() => writeSettings(mx, moveSectionContent(readSettings(mx), tag, direction)));
+export const moveSection = (
+  mx: MatrixClient,
+  tag: string,
+  direction: -1 | 1,
+  /** Section tags shown in the list the move was made from (moves step over hidden ones). */
+  visibleTags?: string[]
+) =>
+  enqueue(() =>
+    writeSettings(
+      mx,
+      moveSectionContent(
+        readSettings(mx),
+        tag,
+        direction,
+        visibleTags ? (t: string) => visibleTags.includes(t) : undefined
+      )
+    )
+  );
+
+/**
+ * A joined DM: shown in Home's People section (or another section it is
+ * tagged into), so Home's room route must open it too.
+ */
+export const useIsHomeDirectRoom = (room: Room | null | undefined): boolean => {
+  const mDirects = useAtomValue(mDirectAtom);
+  return !!room && mDirects.has(room.roomId) && room.getMyMembership() === 'join';
+};
 
 /** Delete a section; its rooms are untagged and go back to Chats. */
 export const deleteSection = (mx: MatrixClient, tag: string) =>

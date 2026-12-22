@@ -5,6 +5,7 @@
 // plain node in scripts/test-windows.js. main.js does the wiring.
 
 const APP_NAME = 'iCinny';
+const NAV = require('./nav-history');
 const BAR_HEIGHT = 28; // same as profile-bar.js
 
 // --- Unread count ------------------------------------------------------------
@@ -124,7 +125,11 @@ function senderIsWindow(sender, win) {
 }
 
 // --- Menus -----------------------------------------------------------------------
-const viewMenuItems = () => [
+// View starts with Back / Forward (nav-history.js decides the accelerators:
+// Cmd+[ / Cmd+] on the Mac, Alt+Left / Alt+Right shown-only elsewhere).
+const viewMenuItems = (platform, ctx) => [
+  ...NAV.menuItems(platform, (dir) => ctx.navigate && ctx.navigate(dir)),
+  { type: 'separator' },
   { role: 'reload' },
   { role: 'forceReload' },
   { role: 'toggleDevTools' },
@@ -138,7 +143,8 @@ const viewMenuItems = () => [
 
 // ctx: appName, checkForUpdates(), profilesMenu() [darwin];
 //      about(), newProfile(), editProfile(), deleteProfileItem() -> item|null,
-//      closeWindow(), quit(), cycleWindows(), profileWindowItems() [win32].
+//      closeWindow(), quit(), cycleWindows(), profileWindowItems() [win32];
+//      navigate(dir) [both: View → Back / Forward].
 function menuTemplate(platform, ctx) {
   if (platform !== 'win32') {
     // The macOS menu, exactly as before Windows support.
@@ -159,7 +165,7 @@ function menuTemplate(platform, ctx) {
         ],
       },
       { role: 'editMenu' },
-      { label: 'View', submenu: viewMenuItems() },
+      { label: 'View', submenu: viewMenuItems(platform, ctx) },
       ctx.profilesMenu(),
       // The standard Window menu lists every open window by title ("iCinny —
       // <Name>") and gives Cmd+` to cycle them.
@@ -182,7 +188,7 @@ function menuTemplate(platform, ctx) {
       ],
     },
     { role: 'editMenu' },
-    { label: '&View', submenu: viewMenuItems() },
+    { label: '&View', submenu: viewMenuItems(platform, ctx) },
     {
       label: '&Window',
       submenu: [

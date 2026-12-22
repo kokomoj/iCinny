@@ -24,6 +24,8 @@
       "oauth.js",
       "profile-bar.js",
       "profiles.js",
+      "unread-style.js",
+      "nav-history.js",
       "profile-preload.js",
       "updater.js",
       "updater-win.js",

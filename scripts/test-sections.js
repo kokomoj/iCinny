@@ -51,12 +51,13 @@ test('parseSectionData: drops malformed entries', () => {
   assert.deepStrictEqual(S.parseSectionData(undefined), {});
 });
 
-test('getDisplaySections: Favourites, stored order (People skipped), Low Priority', () => {
+test('getDisplaySections: Favourites, stored order (People included), Low Priority', () => {
   const sections = S.getDisplaySections(elementSample());
   assert.deepStrictEqual(
     sections.map((s) => [s.tag, s.name, s.kind]),
     [
       ['m.favourite', 'Favourites', 'favourite'],
+      ['im.vector.fake.direct', 'People', 'people'],
       [FAMILY, 'Family', 'custom'],
       ['chats', 'Chats', 'chats'],
       [WORK, 'Work', 'custom'],
@@ -65,16 +66,16 @@ test('getDisplaySections: Favourites, stored order (People skipped), Low Priorit
   );
 });
 
-test('getDisplaySections: no settings → chats only between the fixed sections; stale/unknown tags skipped; chats appended', () => {
+test('getDisplaySections: no settings → People + Chats between the fixed sections; stale/unknown tags skipped; chats appended', () => {
   assert.deepStrictEqual(
     S.getDisplaySections(undefined).map((s) => s.tag),
-    ['m.favourite', 'chats', 'm.lowpriority']
+    ['m.favourite', 'im.vector.fake.direct', 'chats', 'm.lowpriority']
   );
   const settings = elementSample();
   settings['RoomList.OrderedCustomSections'] = [WORK, 'element.io.section.deleted', 'future.thing', FAMILY];
   assert.deepStrictEqual(
     S.getDisplaySections(settings).map((s) => s.tag),
-    ['m.favourite', WORK, FAMILY, 'chats', 'm.lowpriority']
+    ['m.favourite', 'im.vector.fake.direct', WORK, FAMILY, 'chats', 'm.lowpriority']
   );
 });
 
@@ -83,8 +84,120 @@ test('getDisplaySections: a section missing from the order list still shows (abo
   settings['RoomList.OrderedCustomSections'] = ['chats', WORK];
   assert.deepStrictEqual(
     S.getDisplaySections(settings).map((s) => s.tag),
+    ['m.favourite', 'im.vector.fake.direct', FAMILY, 'chats', WORK, 'm.lowpriority']
+  );
+});
+
+// --- People (DMs in Home) ----------------------------------------------------------
+test('getDisplaySections: People sits where Element stored it (e.g. below Chats)', () => {
+  const settings = elementSample();
+  settings['RoomList.OrderedCustomSections'] = [FAMILY, 'chats', 'im.vector.fake.direct', WORK];
+  assert.deepStrictEqual(
+    S.getDisplaySections(settings).map((s) => s.tag),
+    ['m.favourite', FAMILY, 'chats', 'im.vector.fake.direct', WORK, 'm.lowpriority']
+  );
+});
+
+test("getDisplaySections: Element's RoomList.showPeopleSection=false hides People (its stored position is kept)", () => {
+  const settings = elementSample();
+  settings['RoomList.showPeopleSection'] = false;
+  assert.deepStrictEqual(
+    S.getDisplaySections(settings).map((s) => s.tag),
     ['m.favourite', FAMILY, 'chats', WORK, 'm.lowpriority']
   );
+  assert.strictEqual(S.getReorderable(settings)[0], 'im.vector.fake.direct');
+});
+
+test('sectionOfRoom: Element membership — a section tag wins over being a DM; untagged DMs go to People', () => {
+  const sections = S.getDisplaySections(elementSample());
+  const dm = true;
+  assert.strictEqual(S.sectionOfRoom([], sections, dm), 'im.vector.fake.direct');
+  assert.strictEqual(S.sectionOfRoom(['u.other'], sections, dm), 'im.vector.fake.direct');
+  assert.strictEqual(S.sectionOfRoom(['m.favourite'], sections, dm), 'm.favourite');
+  assert.strictEqual(S.sectionOfRoom(['m.lowpriority'], sections, dm), 'm.lowpriority');
+  assert.strictEqual(S.sectionOfRoom([WORK], sections, dm), WORK);
+  assert.strictEqual(S.sectionOfRoom(['m.lowpriority', 'm.favourite'], sections, dm), 'm.favourite');
+  // Not a DM → Chats, as before.
+  assert.strictEqual(S.sectionOfRoom([], sections, false), 'chats');
+  assert.strictEqual(S.sectionOfRoom([], sections), 'chats');
+  // People not displayed (Element setting off, or a space's list) → DMs go to Chats.
+  const noPeople = sections.filter((s) => s.kind !== 'people');
+  assert.strictEqual(S.sectionOfRoom([], noPeople, dm), 'chats');
+});
+
+test('assignRooms with DMs: every room in exactly one section', () => {
+  const sections = S.getDisplaySections(elementSample());
+  const tags = {
+    '!room': [],
+    '!dm-unread': [],
+    '!dm-fav': ['m.favourite'],
+    '!dm-work': [WORK],
+    '!dm-low': ['m.lowpriority'],
+    '!room-fav': ['m.favourite'],
+  };
+  const directs = new Set(['!dm-unread', '!dm-fav', '!dm-work', '!dm-low']);
+  const byTag = S.assignRooms(Object.keys(tags), (id) => tags[id], sections, (id) => directs.has(id));
+  assert.deepStrictEqual(Object.fromEntries(byTag), {
+    'm.favourite': ['!dm-fav', '!room-fav'],
+    'im.vector.fake.direct': ['!dm-unread'],
+    [FAMILY]: [],
+    chats: ['!room'],
+    [WORK]: ['!dm-work'],
+    'm.lowpriority': ['!dm-low'],
+  });
+  const all = [...byTag.values()].flat();
+  assert.strictEqual(all.length, Object.keys(tags).length);
+  assert.strictEqual(new Set(all).size, all.length);
+});
+
+test('visibleSections: People only when it holds a DM', () => {
+  const sections = S.getDisplaySections(elementSample());
+  const empty = S.assignRooms(['!room'], () => [], sections, () => false);
+  assert.ok(!S.visibleSections(sections, empty, 'home-space', () => false).some((s) => s.kind === 'people'));
+  const withDm = S.assignRooms(['!dm'], () => [], sections, () => true);
+  assert.ok(S.visibleSections(sections, withDm, 'home-space', () => false).some((s) => s.kind === 'people'));
+});
+
+test('sectionsForList: People in Home only; space lists are unchanged', () => {
+  const sections = S.getDisplaySections(elementSample());
+  assert.deepStrictEqual(S.sectionsForList(sections, 'home-space'), sections);
+  assert.ok(!S.sectionsForList(sections, '!space:example.org').some((s) => s.kind === 'people'));
+  assert.strictEqual(S.sectionsForList(sections, '!space:example.org').length, sections.length - 1);
+});
+
+test('homeListRooms: Home rooms plus joined DMs, each once, Home order first', () => {
+  const home = ['!a', '!b'];
+  const joined = ['!a', '!dm1', '!b', '!dm2', '!other', '!dm-left-is-not-here'];
+  const directs = new Set(['!dm1', '!dm2', '!dm-invited']);
+  assert.deepStrictEqual(S.homeListRooms(home, joined, directs), ['!a', '!b', '!dm1', '!dm2']);
+  assert.deepStrictEqual(S.homeListRooms(home, joined, new Set()), home);
+  // A DM that is also listed as a Home room is not duplicated.
+  assert.deepStrictEqual(S.homeListRooms(['!dm1'], ['!dm1'], directs), ['!dm1']);
+});
+
+test('moveSection: People moves like the other sections; foreign keys preserved (Element order format)', () => {
+  // display middle order: People, Family, Chats, Work
+  const down = S.moveSection(elementSample(), 'im.vector.fake.direct', 1);
+  assert.deepStrictEqual(down['RoomList.OrderedCustomSections'], [FAMILY, 'im.vector.fake.direct', 'chats', WORK]);
+  const below = S.moveSection(down, 'im.vector.fake.direct', 1);
+  assert.deepStrictEqual(below['RoomList.OrderedCustomSections'], [FAMILY, 'chats', 'im.vector.fake.direct', WORK]);
+  assert.deepStrictEqual(below['RoomList.CustomSectionData'], elementSample()['RoomList.CustomSectionData']);
+  assert.strictEqual(below['RoomList.showPeopleSection'], true);
+  assert.deepStrictEqual(below.SomeOtherElementSetting, { nested: [1, 2, 3] });
+  assert.strictEqual(S.canMoveSection(elementSample(), 'im.vector.fake.direct', -1), false);
+  assert.strictEqual(S.canMoveSection(elementSample(), 'im.vector.fake.direct', 1), true);
+});
+
+test('moveSection/canMoveSection: only step over sections visible in this list', () => {
+  // A space list (or Home without DMs) does not show People: Family is first there.
+  const visible = (t) => t !== 'im.vector.fake.direct';
+  assert.strictEqual(S.canMoveSection(elementSample(), FAMILY, -1, visible), false);
+  assert.strictEqual(S.canMoveSection(elementSample(), FAMILY, -1), true);
+  const same = S.moveSection(elementSample(), FAMILY, -1, visible);
+  assert.deepStrictEqual(same['RoomList.OrderedCustomSections'], elementSample()['RoomList.OrderedCustomSections']);
+  // Hidden (empty) Work section is stepped over: Chats is last visible.
+  const noWork = (t) => t !== WORK;
+  assert.strictEqual(S.canMoveSection(elementSample(), 'chats', 1, noWork), false);
 });
 
 test('assignRooms: rooms land in the first matching section in display order, else Chats', () => {
@@ -101,6 +214,7 @@ test('assignRooms: rooms land in the first matching section in display order, el
   const byTag = S.assignRooms(Object.keys(tags), (id) => tags[id], sections);
   assert.deepStrictEqual(Object.fromEntries(byTag), {
     'm.favourite': ['!favwork'],
+    'im.vector.fake.direct': [],
     [FAMILY]: ['!famwork'],
     chats: ['!plain', '!stale'],
     [WORK]: ['!work', '!lowwork'],
@@ -168,22 +282,27 @@ test('deleteSection: removes it from both data and order, keeps the rest', () =>
   assert.strictEqual(after['RoomList.showPeopleSection'], true);
 });
 
-test('moveSection: swaps with the visible neighbour, stepping over People', () => {
-  // display middle order: Family, Chats, Work (People hidden)
-  const up = S.moveSection(elementSample(), WORK, -1);
+test('moveSection: swaps with the visible neighbour, stepping over People when it is not shown', () => {
+  // display middle order: People, Family, Chats, Work; with People not shown
+  // in this list (e.g. no DMs), moves step over it.
+  const noPeople = (t) => t !== 'im.vector.fake.direct';
+  const up = S.moveSection(elementSample(), WORK, -1, noPeople);
   assert.deepStrictEqual(up['RoomList.OrderedCustomSections'], ['im.vector.fake.direct', FAMILY, WORK, 'chats']);
-  const up2 = S.moveSection(up, WORK, -1);
+  const up2 = S.moveSection(up, WORK, -1, noPeople);
   assert.deepStrictEqual(up2['RoomList.OrderedCustomSections'], ['im.vector.fake.direct', WORK, FAMILY, 'chats']);
   // already first visible: unchanged
-  const same = S.moveSection(up2, WORK, -1);
+  const same = S.moveSection(up2, WORK, -1, noPeople);
   assert.deepStrictEqual(same['RoomList.OrderedCustomSections'], up2['RoomList.OrderedCustomSections']);
+  // With People shown, the next step up goes above it.
+  const top = S.moveSection(up2, WORK, -1);
+  assert.deepStrictEqual(top['RoomList.OrderedCustomSections'], [WORK, 'im.vector.fake.direct', FAMILY, 'chats']);
   const down = S.moveSection(elementSample(), FAMILY, 1);
   assert.deepStrictEqual(down['RoomList.OrderedCustomSections'], ['im.vector.fake.direct', 'chats', FAMILY, WORK]);
   assert.deepStrictEqual(down.SomeOtherElementSetting, { nested: [1, 2, 3] });
 });
 
 test('canMoveSection: whether up/down is possible', () => {
-  assert.strictEqual(S.canMoveSection(elementSample(), FAMILY, -1), false);
+  assert.strictEqual(S.canMoveSection(elementSample(), FAMILY, -1), true); // People is above
   assert.strictEqual(S.canMoveSection(elementSample(), FAMILY, 1), true);
   assert.strictEqual(S.canMoveSection(elementSample(), WORK, 1), false);
 });

@@ -56,7 +56,12 @@ export function parseSectionData(settings: SettingsContent | undefined): CustomS
   return out;
 }
 
-export type SectionKind = 'favourite' | 'custom' | 'chats' | 'lowpriority';
+export type SectionKind = 'favourite' | 'people' | 'custom' | 'chats' | 'lowpriority';
+
+/** Element's account setting (default true) that shows the People section. */
+export const SHOW_PEOPLE_KEY = 'RoomList.showPeopleSection';
+export const showPeopleSection = (settings: SettingsContent | undefined): boolean =>
+  settings?.[SHOW_PEOPLE_KEY] !== false;
 
 export type DisplaySection = {
   tag: string;
@@ -95,13 +100,20 @@ export function getReorderable(settings: SettingsContent | undefined): string[] 
   return order;
 }
 
-/** Sections in display order: Favourites, custom sections and Chats in stored order, Low Priority. */
+/**
+ * Sections in display order, as Element's getOrderedSectionTags: Favourites,
+ * then People / custom sections / Chats in stored order, then Low Priority.
+ * People is left out when Element's `RoomList.showPeopleSection` is false.
+ */
 export function getDisplaySections(settings: SettingsContent | undefined): DisplaySection[] {
   const data = parseSectionData(settings);
+  const people = showPeopleSection(settings);
   const middle: DisplaySection[] = [];
   getReorderable(settings).forEach((tag) => {
     if (tag === CHATS_TAG) middle.push({ tag, name: 'Chats', kind: 'chats' });
-    else if (isCustomSectionTag(tag) && data[tag]) {
+    else if (tag === PEOPLE_TAG) {
+      if (people) middle.push({ tag, name: 'People', kind: 'people' });
+    } else if (isCustomSectionTag(tag) && data[tag]) {
       const section: DisplaySection = { tag, name: data[tag].name, kind: 'custom' };
       if (data[tag].spaceId !== undefined) section.spaceId = data[tag].spaceId;
       middle.push(section);
@@ -114,22 +126,53 @@ export function getDisplaySections(settings: SettingsContent | undefined): Displ
   ];
 }
 
-/** The tag of the section a room with these tags is shown in. */
-export function sectionOfRoom(roomTags: string[], sections: DisplaySection[]): string {
+/**
+ * The section a room is shown in — Element's SectionFilter.keyFor
+ * (apps/web/src/stores/room-list-v3/skip-list/filters/SectionFilter.ts):
+ * the first displayed section whose tag the room carries wins (a tag the user
+ * applied beats being a DM); otherwise a DM goes to People when People is
+ * displayed; everything else goes to Chats. (Invites are not in Cinny's lists.)
+ */
+export function sectionOfRoom(roomTags: string[], sections: DisplaySection[], isDirect = false): string {
   const found = sections.find((s) => s.kind !== 'chats' && roomTags.includes(s.tag));
-  return found ? found.tag : CHATS_TAG;
+  if (found) return found.tag;
+  if (isDirect && sections.some((s) => s.kind === 'people')) return PEOPLE_TAG;
+  return CHATS_TAG;
 }
 
 /** Room ids grouped by section tag (every displayed section gets an entry, in display order). */
 export function assignRooms(
   roomIds: string[],
   getRoomTags: (roomId: string) => string[],
-  sections: DisplaySection[]
+  sections: DisplaySection[],
+  isDirect: (roomId: string) => boolean = () => false
 ): Map<string, string[]> {
   const out = new Map<string, string[]>();
   sections.forEach((s) => out.set(s.tag, []));
   roomIds.forEach((roomId) => {
-    out.get(sectionOfRoom(getRoomTags(roomId), sections))?.push(roomId);
+    out.get(sectionOfRoom(getRoomTags(roomId), sections, isDirect(roomId)))?.push(roomId);
+  });
+  return out;
+}
+
+/** The sections a room list can use: People only in Home (space lists are unchanged). */
+export function sectionsForList(sections: DisplaySection[], spaceKey: string): DisplaySection[] {
+  if (spaceKey === HOME_SPACE_ID) return sections;
+  return sections.filter((s) => s.kind !== 'people');
+}
+
+/**
+ * Home's room list: Cinny's Home rooms (rooms in no space, DMs excluded) plus
+ * the joined DMs (`joinedRooms` ∩ `directs`), each once, Home rooms first.
+ */
+export function homeListRooms(homeRooms: string[], joinedRooms: string[], directs: Set<string>): string[] {
+  const seen = new Set(homeRooms);
+  const out = [...homeRooms];
+  joinedRooms.forEach((id) => {
+    if (directs.has(id) && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
   });
   return out;
 }
@@ -267,17 +310,27 @@ export function deleteSection(settings: SettingsContent | undefined, tag: string
   return withSections(settings, data, order);
 }
 
-const isVisibleReorderable = (tag: string, data: CustomSectionData) =>
-  tag === CHATS_TAG || (isCustomSectionTag(tag) && tag in data);
+/** Reorderable sections that are displayed: Chats, existing custom sections, People unless Element hides it. */
+const isVisibleReorderable = (tag: string, data: CustomSectionData, people: boolean) =>
+  tag === CHATS_TAG || (tag === PEOPLE_TAG && people) || (isCustomSectionTag(tag) && tag in data);
 
-/** The visible section a section would swap with (-1 = up, 1 = down), if any. */
+/**
+ * The section a section would swap with (-1 = up, 1 = down), if any.
+ * `isVisible` limits it to the sections shown in the current list (People is
+ * not shown in spaces or without DMs; empty custom sections only in their own
+ * space), so one click always moves past a section the user can see.
+ */
 const moveNeighbour = (
   settings: SettingsContent | undefined,
   tag: string,
-  direction: -1 | 1
+  direction: -1 | 1,
+  isVisible: (tag: string) => boolean = () => true
 ): string | undefined => {
   const data = parseSectionData(settings);
-  const visible = getReorderable(settings).filter((t) => isVisibleReorderable(t, data));
+  const people = showPeopleSection(settings);
+  const visible = getReorderable(settings).filter(
+    (t) => t === tag || (isVisibleReorderable(t, data, people) && isVisible(t))
+  );
   const i = visible.indexOf(tag);
   if (i === -1) return undefined;
   return visible[i + direction];
@@ -286,18 +339,20 @@ const moveNeighbour = (
 export const canMoveSection = (
   settings: SettingsContent | undefined,
   tag: string,
-  direction: -1 | 1
-): boolean => moveNeighbour(settings, tag, direction) !== undefined;
+  direction: -1 | 1,
+  isVisible?: (tag: string) => boolean
+): boolean => moveNeighbour(settings, tag, direction, isVisible) !== undefined;
 
 /** Moves a section one place up (-1) or down (1) among the displayed sections. */
 export function moveSection(
   settings: SettingsContent | undefined,
   tag: string,
-  direction: -1 | 1
+  direction: -1 | 1,
+  isVisible?: (tag: string) => boolean
 ): SettingsContent {
   const data = parseSectionData(settings);
   const order = getReorderable(settings);
-  const neighbour = moveNeighbour(settings, tag, direction);
+  const neighbour = moveNeighbour(settings, tag, direction, isVisible);
   if (neighbour === undefined) return withSections(settings, data, order);
   const without = order.filter((t) => t !== tag);
   const at = without.indexOf(neighbour);
