@@ -10,6 +10,11 @@ A macOS app for [Matrix](https://matrix.org) chat: the [Cinny](https://github.co
 
 The app is signed with a Developer ID and notarized by Apple. It checks for updates shortly after launch and every 4 hours, and installs them when you choose **Restart Now** (or the next time you quit). You can also use **iCinny → Check for Updates…**.
 
+## Copying and pasting
+
+- **Right-click** text, links, images and the message box for Copy, Paste, Copy Link, Copy Image and spelling suggestions. (A plain right-click on a message still opens Cinny's message menu; select text first to copy it.)
+- **Long pastes** (over 2,000 characters or 40 lines) are attached as **Pasted text.txt** next to any screenshots or files, instead of filling the message box. To paste long text into the message itself, use **Cmd+Shift+V** (Ctrl+Shift+V on Windows) or right-click → **Paste and Match Style**.
+
 ## Profiles
 
 iCinny can run several copies side by side, each signed into a different account or homeserver and told apart by its Dock icon colour. Use the **Profiles** menu to:
@@ -23,9 +28,9 @@ The original "iCinny" is the default profile and keeps its existing login. Named
 
 ## Windows
 
-1. Download the installer for your PC (Windows is in testing, so these come from the current pre-release, [build 31](https://github.com/kokomoj/iCinny/releases/tag/v4.12.8-b31)):
-   - **[iCinny-win-x64-setup.exe](https://github.com/kokomoj/iCinny/releases/download/v4.12.8-b31/iCinny-win-x64-setup.exe)** for most PCs (Intel or AMD).
-   - **[iCinny-win-arm64-setup.exe](https://github.com/kokomoj/iCinny/releases/download/v4.12.8-b31/iCinny-win-arm64-setup.exe)** for ARM PCs (for example Snapdragon laptops).
+1. Download the installer for your PC (Windows is in testing, so these come from the current pre-release, [build 37](https://github.com/kokomoj/iCinny/releases/tag/v4.12.8-b37)):
+   - **[iCinny-win-x64-setup.exe](https://github.com/kokomoj/iCinny/releases/download/v4.12.8-b37/iCinny-win-x64-setup.exe)** for most PCs (Intel or AMD).
+   - **[iCinny-win-arm64-setup.exe](https://github.com/kokomoj/iCinny/releases/download/v4.12.8-b37/iCinny-win-arm64-setup.exe)** for ARM PCs (for example Snapdragon laptops).
 2. Run it. It installs for your user only, with no administrator prompt, and adds an **iCinny** Start-menu shortcut.
 
 If a build is not code-signed, Windows SmartScreen shows "Windows protected your PC" on the first run: click **More info → Run anyway**. Signed builds don't show this warning (a brand-new signing certificate can still trigger it for a while until it builds up reputation).

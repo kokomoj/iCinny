@@ -30,6 +30,7 @@
       "updater.js",
       "updater-win.js",
       "win-shell.js",
+      "context-menu.js",
       "build-info.json",
       "update-pubkey.pem",
       "ui/**/*",

@@ -8,7 +8,7 @@
 // so its login is untouched); every NAMED profile uses its own persisted
 // session partition so its storage is isolated. The coloured header bar and the
 // notification tag — applied per window — are how profiles are told apart.
-const { app, BrowserWindow, protocol, net, shell, session, Menu, dialog, ipcMain, nativeImage, Tray, powerMonitor } = require('electron');
+const { app, BrowserWindow, protocol, net, shell, session, Menu, dialog, ipcMain, nativeImage, Tray, powerMonitor, clipboard } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { pathToFileURL } = require('url');
@@ -19,6 +19,7 @@ const profileBar = require('./profile-bar');
 const unreadStyle = require('./unread-style');
 const NAV = require('./nav-history');
 const W = require('./win-shell');
+const contextMenu = require('./context-menu');
 
 // Windows-only behaviour (tray, taskbar overlay, caption buttons, X hides) is
 // behind IS_WIN; every macOS path is unchanged.
@@ -308,6 +309,9 @@ function openProfileWindow(slug) {
   win.webContents.on('dom-ready', () => applyProfileBar(win, slug));
   // Unread rooms stand out in the room list (unread-style.js); every platform.
   win.webContents.on('dom-ready', () => win.webContents.insertCSS(unreadStyle.CSS).catch(() => {}));
+  // Right-click menu (Copy/Paste, links, images, spelling) wherever Cinny
+  // doesn't show its own message menu (context-menu.js).
+  contextMenu.attach(win.webContents, { Menu, clipboard, shell, BrowserWindow });
 
   // External links → default browser, never a new Electron window.
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -651,6 +655,7 @@ function openProfileEditor(mode, slug) {
     },
   });
   editorWin.setMenuBarVisibility(false);
+  contextMenu.attach(editorWin.webContents, { Menu, clipboard, shell, BrowserWindow });
   editorWin.loadFile(path.join(__dirname, 'ui', 'profile-editor.html'));
   editorWin.on('closed', () => { editorWin = null; });
 
