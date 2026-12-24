@@ -28,9 +28,9 @@ The original "iCinny" is the default profile and keeps its existing login. Named
 
 ## Windows
 
-1. Download the installer for your PC (Windows is in testing, so these come from the current pre-release, [build 37](https://github.com/kokomoj/iCinny/releases/tag/v4.12.8-b37)):
-   - **[iCinny-win-x64-setup.exe](https://github.com/kokomoj/iCinny/releases/download/v4.12.8-b37/iCinny-win-x64-setup.exe)** for most PCs (Intel or AMD).
-   - **[iCinny-win-arm64-setup.exe](https://github.com/kokomoj/iCinny/releases/download/v4.12.8-b37/iCinny-win-arm64-setup.exe)** for ARM PCs (for example Snapdragon laptops).
+1. Download the installer for your PC (from the [latest release](https://github.com/kokomoj/iCinny/releases/latest)):
+   - **[iCinny-win-x64-setup.exe](https://github.com/kokomoj/iCinny/releases/latest/download/iCinny-win-x64-setup.exe)** for most PCs (Intel or AMD).
+   - **[iCinny-win-arm64-setup.exe](https://github.com/kokomoj/iCinny/releases/latest/download/iCinny-win-arm64-setup.exe)** for ARM PCs (for example Snapdragon laptops).
 2. Run it. It installs for your user only, with no administrator prompt, and adds an **iCinny** Start-menu shortcut.
 
 If a build is not code-signed, Windows SmartScreen shows "Windows protected your PC" on the first run: click **More info → Run anyway**. Signed builds don't show this warning (a brand-new signing certificate can still trigger it for a while until it builds up reputation).
